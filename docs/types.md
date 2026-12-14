@@ -124,10 +124,14 @@ end
 ```
 
 Type specifications accept symbols, Record or Scalar classes, prepared
-descriptors, and `[type, parameters]` pairs. Length expressions inside nested
-array descriptors use the containing record; broader parent/index parameter
-resolution remains tracked in #2. Every array requires `initial_length`; its
-encoded element count must match. Sentinel and EOF array modes remain in #6.
+descriptors, and `[type, parameters]` pairs. Element expressions have their own
+`index` and can resolve declared parameters and containing fields through
+parent scopes. Fixed-count arrays use `initial_length` and require matching
+output lengths by default; `strict_length: false` permits explicit output
+resizing. `read_until` supports predicates and `:eof`. With neither count nor
+termination mode, arrays initialize/read empty and can serialize assigned values.
+See [array modes](arrays.md) for termination, truncation and packed-bit rules,
+and [array values](array-values.md) for standalone Array and Uint8Array APIs.
 Nested arrays contribute to aggregate element and compound-depth budgets.
 Computed scalar types inside a buffer retain read-only getter behavior.
 Assertions and computed-value checks inside arrays or buffers run after the
@@ -136,7 +140,8 @@ containing record has finished decoding, so later fields are available.
 `BinData.register(:name, Klass)` accepts Record and Scalar subclasses. Repeating
 the identical registration is harmless; replacing a different type or a built-in
 name raises `SchemaError`. Registration remains explicit. Automatic namespace
-lookup and custom parameter declarations are not implemented yet.
+lookup remains unfinished; inherited custom parameter declarations and their
+evaluation rules are described in [parameters](parameters.md).
 
 See [compatibility](compatibility.md), [bounded I/O](io.md), and the
 [pinned upstream inventory](upstream-inventory.md) for the remaining gaps.

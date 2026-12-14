@@ -128,6 +128,10 @@ module BinData
       def count_bytes_remaining(name = nil, options = {}); field(:count_bytes_remaining, name, options); end
       def buffer(name = nil, options = {}, &block); field(:buffer, name, options, &block); end
 
+      # Declare this entry point explicitly: test harnesses and host programs
+      # may already define Kernel#skip, which would bypass method_missing.
+      def skip(name = nil, options = {}); field(:skip, name, options); end
+
       def record(name = nil, options = {}, &block)
         field(:record, name, options, &block)
       end
@@ -265,6 +269,7 @@ module BinData
       decoded = fresh_record
       decoded.decode_record(reader, context)
       @values = decoded.instance_variable_get(:@values)
+      @layout_result = decoded.instance_variable_get(:@layout_result)
       rebind_values
       self
     end
@@ -277,6 +282,7 @@ module BinData
       decoded.decode_record(reader, context)
       raise DecodeError, 'trailing bytes after record' unless reader.offset == source.bytesize
       @values = decoded.instance_variable_get(:@values)
+      @layout_result = decoded.instance_variable_get(:@layout_result)
       rebind_values
       self
     end
@@ -316,42 +322,82 @@ module BinData
       end.map { |field| field.name }
     end
 
+    # Positions describe the last completed traversal. Explicit measurement
+    # refreshes them after changes to mutable values, using the usual budgets.
+    def measure_layout!(limits = {})
+      raise SchemaError, 'cannot measure layout during a traversal' if @layout_frame
+      to_binary_s(limits)
+      self
+    end
+
+    def __layout_origin_bit
+      layout_frame[:origin]
+    end
+
+    def abs_offset
+      __layout_origin_bit / 8
+    end
+
+    def rel_offset
+      origin = @parent && @parent.respond_to?(:__layout_origin_bit) ? @parent.__layout_origin_bit : 0
+      abs_offset - origin / 8
+    end
+
+    def field_offset(name, options = {})
+      position, frame = measured_field_position(name, options)
+      options[:absolute] ? position / 8 : position / 8 - frame[:origin] / 8
+    end
+
+    def field_bit_offset(name, options = {})
+      position, frame = measured_field_position(name, options)
+      options[:absolute] ? position : position - frame[:origin]
+    end
+
     # Internal traversal methods are public so nested records avoid reflection.
     def decode_record(reader, context)
       with_context(context) do
-        @reading = true
-        @type_validations = []
-        @skipped_fields = {}
-        begin
-          self.class.fields.each do |field|
-            if field.descriptor.included?(self)
-              @values[field.key] = decode_field(field, reader, context)
-            else
-              @values.delete(field.key)
-              @skipped_fields[field.key] = true
+        with_record_layout(reader) do
+          @reading = true
+          @type_validations = []
+          @skipped_fields = {}
+          begin
+            self.class.fields.each do |field|
+              if field.descriptor.included?(self)
+                Layout.align_field(self, field.descriptor, reader, __layout_origin_bit, false)
+                value, position = reader.capture_position { decode_field(field, reader, context) }
+                @values[field.key] = value
+                @layout_frame[:fields][field.key] = position
+              else
+                @values.delete(field.key)
+                @skipped_fields[field.key] = true
+              end
             end
+          ensure
+            @reading = false
           end
-        ensure
-          @reading = false
+          self.class.fields.each do |field|
+            next if @skipped_fields[field.key]
+            field.descriptor.check_value(self, @values[field.key], DecodeError)
+          end
+          @type_validations.each { |entry| entry[0].check_value(entry[2], entry[1], DecodeError) }
+          @type_validations = nil
+          @skipped_fields = nil
         end
-        self.class.fields.each do |field|
-          next if @skipped_fields[field.key]
-          field.descriptor.check_value(self, @values[field.key], DecodeError)
-        end
-        @type_validations.each { |entry| entry[0].check_value(entry[2], entry[1], DecodeError) }
-        @type_validations = nil
-        @skipped_fields = nil
       end
       self
     end
 
     def encode_record(writer, context)
       with_context(context) do
-        self.class.fields.each do |field|
-          next unless field.descriptor.included?(self)
-          value = get_field(field, true)
-          field.descriptor.check_value(self, value, EncodeError)
-          encode_field(field, value, writer, context)
+        with_record_layout(writer) do
+          self.class.fields.each do |field|
+            next unless field.descriptor.included?(self)
+            value = get_field(field, true)
+            field.descriptor.check_value(self, value, EncodeError)
+            Layout.align_field(self, field.descriptor, writer, __layout_origin_bit, true)
+            _, position = writer.capture_position { encode_field(field, value, writer, context) }
+            @layout_frame[:fields][field.key] = position
+          end
         end
       end
     end
@@ -382,6 +428,81 @@ module BinData
     end
 
     private
+
+    def layout_frame
+      return @layout_frame if @layout_frame
+      ancestor = active_ancestor_layout
+      if ancestor
+        frame = @layout_result
+        frame = frame[:parent] while frame && !frame.equal?(ancestor)
+        raise SchemaError, 'record has not been reached in this layout' unless frame
+      end
+      unless @layout_result
+        if @parent && @parent.respond_to?(:measure_layout!)
+          @parent.measure_layout!
+        else
+          measure_layout!
+        end
+      end
+      raise SchemaError, 'record has no completed layout' unless @layout_result
+      @layout_result
+    end
+
+    def active_ancestor_layout
+      owner = @parent
+      while owner
+        frame = owner.instance_variable_get(:@layout_frame) if owner.is_a?(Record)
+        return frame if frame
+        owner = owner.respond_to?(:parent) ? owner.parent : nil
+      end
+      nil
+    end
+
+    def measured_field_position(name, options)
+      unless options.is_a?(::Hash) && options.keys.all? { |key| key == :absolute } &&
+          (!options.key?(:absolute) || options[:absolute] == true || options[:absolute] == false)
+        raise ArgumentError, 'offset options accept only absolute: true or false'
+      end
+      field = find_field(name)
+      frame = layout_frame
+      unless frame[:fields].key?(field.key)
+        raise SchemaError, "field #{field.name} has no position in this layout"
+      end
+      [frame[:fields][field.key], frame]
+    end
+
+    def with_record_layout(cursor)
+      previous = @layout_frame
+      ancestor = active_ancestor_layout
+      shared = ancestor && ancestor[:cursor].equal?(cursor.__layout_identity)
+      temporary = ancestor && (ancestor[:temporary] || !shared)
+      restorations = temporary ? (shared ? ancestor[:restorations] : []) : nil
+      frame = { :origin => cursor.bit_position, :fields => {},
+                :cursor => cursor.__layout_identity, :parent => shared ? ancestor : nil,
+                :temporary => temporary, :restorations => restorations }
+      @layout_frame = frame
+      mark_layout_origin(cursor)
+      begin
+        result = yield
+        restorations << [self, @layout_result] if restorations
+        @layout_result = frame
+        result
+      ensure
+        # Descendants remain queryable inside an independent measurement.
+        # Restore their enclosing-traversal positions only when it finishes.
+        if temporary && !shared
+          until restorations.empty?
+            object, old_layout = restorations.pop
+            object.instance_variable_set(:@layout_result, old_layout)
+          end
+        end
+        @layout_frame = previous
+      end
+    end
+
+    def mark_layout_origin(cursor)
+      cursor.mark_position
+    end
 
     def fresh_record
       result = self.class.parameter_names.empty? ? self.class.new : self.class.new({}, @parameter_inputs)

@@ -48,16 +48,51 @@ Implemented on the shared descriptor and cursor foundations:
 * Choice alternatives and explicit fallbacks, independently cached branches,
   `copy_on_change`, reusable/standalone choices, `onlyif`, Virtual and hidden
   fields.
-* Expanded upstream coverage through `tools/upstream_features.rb`, bringing
-  the differential suite to 296 cases. One mixed bit-order fixture explicitly
-  checks a size difference: both implementations emit four bytes, while
-  upstream reports three and the local implementation reports four.
+* Expanded upstream coverage through `tools/upstream_features.rb` for
+  bitfields, compound declarations and custom codecs. One mixed bit-order
+  fixture explicitly checks a size difference: both implementations emit four
+  bytes, while upstream reports three and the local implementation reports four.
 
 This implements the bounded feature scope of #4 and the choice/conditional
 field scope of #8. It advances #2, #5, #6, #7, #10 and #17 without treating their
 remaining upstream APIs as complete. See the
 [compatibility inventory](upstream-inventory.md) for supported semantics and
 deliberate differences.
+
+## Third P0 feature batch: arrays and layout
+
+Implemented on the existing parameter and cursor APIs:
+
+* Predicate and EOF array reads, default-empty arrays, and predicate scopes
+  containing `element`, `index`, and the growing array prefix. Terminators are
+  included; writes validate that the final element terminates the sequence.
+* Strict partial-element EOF errors, forward bit-progress checks, bounded
+  unknown-stream EOF lookahead, and shared element/depth/byte limits. EOF output
+  must finish on a complete byte boundary.
+* Standalone `BinData::Array` with indexed access, insertion, removal,
+  iteration, explicit resizing and cached Choice preservation. Fixed output
+  counts remain strict unless `strict_length: false` is requested.
+* Compact String-backed `Uint8Array` and `uint8_array` fields, mutable byte
+  proxies, detached snapshots, and explicit byte overflow policies.
+* `Skip` by length or forward absolute/relative offset, `Align`, per-field
+  `byte_align`, and `ResumeByteAlignment`; configurable byte fill and optional
+  verification with required physical input padding.
+* Record and field byte/bit positions from actual traversal, explicit
+  record-relative origins, and `measure_layout!` to refresh positions after
+  mutation.
+* Thirty-seven array/byte-array/layout fixtures in
+  `tools/upstream_array_layout.rb`, bringing the pinned differential suite to
+  **333 cases**. The existing mixed bit-order size difference remains checked
+  explicitly; all common-subset wire bytes match independent fixtures.
+
+This implements the feature scope of
+[layout issue #9](https://github.com/ChickenParts/mruby-bindata/issues/9) and
+most of [array issue #6](https://github.com/ChickenParts/mruby-bindata/issues/6).
+Array slice assignment and count-taking `pop`/`shift` remain unfinished. The
+batch also advances the standalone, bounded I/O, inspection and differential
+work without claiming their complete upstream APIs. See [array modes](arrays.md),
+[array values](array-values.md), and [layout and field positions](layout.md)
+for the implemented contracts and deliberate compatibility differences.
 
 ## Next: upstream feature parity
 
@@ -66,9 +101,8 @@ parameter, primitive and bit cursor foundations:
 
 | Area | Remaining work |
 | --- | --- |
-| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | Sentinel and EOF read modes, standalone Array, Uint8Array and the growing typed-array API. Specify partial-element EOF behavior explicitly. |
+| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | Finish the collection surface: slice assignment and count-taking `pop`/`shift`, with the same normalization, cache preservation and allocation limits. Read modes and standalone Array/Uint8Array are implemented. |
 | Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | Upstream `endian :big_and_little` generated variants and their schema behavior. |
-| Layout [#9](https://github.com/ChickenParts/mruby-bindata/issues/9) | Padding/alignment declarations, Skip length/absolute offset and field offsets. |
 | Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | Direct streaming output and standalone Buffer/Rest/CountBytesRemaining wrapper APIs. Preserve shared limits and explicit completion behavior. |
 | Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | DelayedIO, explicit/automatic delayed reads and writes, and Skip until_valid. |
 | Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | Section factories and the transform lifecycle, followed by optional adapters. |

@@ -81,6 +81,41 @@ module BinData
   class ByteCursor
     attr_reader :offset, :length, :context
 
+    # Region cursors share one traversal identity; independent measurements do
+    # not publish positions into an active traversal of their containing record.
+    def __layout_identity; @layout_identity; end
+
+    # Absolute positions are relative to the root cursor's initial origin, not
+    # to the physical file's preexisting seek position.
+    def absolute_offset
+      ensure_access
+      @start + @offset
+    end
+
+    def bit_position
+      absolute_offset * 8 - (@bit_used > 0 ? 8 - @bit_used : 0)
+    end
+
+    # The schema layer observes first I/O after implicit byte/order alignment.
+    # Nested regions share observers so their first access is visible too.
+    def mark_position
+      position = bit_position
+      @position_markers.each { |marker| marker[0] = position if marker[0].nil? }
+      position
+    end
+
+    def capture_position
+      marker = [nil]
+      fallback = bit_position
+      @position_markers << marker
+      begin
+        result = yield
+        [result, marker[0].nil? ? fallback : marker[0]]
+      ensure
+        @position_markers.pop
+      end
+    end
+
     # Byte offsets count bytes already touched. A partial byte is therefore
     # included in offset; bit_offset identifies the bits used within that byte.
     def bit_offset
@@ -187,6 +222,8 @@ module BinData
       @bit_order = nil
       @child = nil
       @closed = false
+      @position_markers = parent ? parent.instance_variable_get(:@position_markers) : []
+      @layout_identity = parent ? parent.__layout_identity : Object.new
     end
 
     def ensure_access
@@ -360,6 +397,7 @@ module BinData
       explicit_length = validate_options(options)
       context.check_bytes(explicit_length) unless explicit_length.nil?
       @source = Source.new(source)
+      @lookahead = []
       if !explicit_length.nil? && !@source.length.nil? && explicit_length > @source.length
         raise TruncatedError, 'declared region extends beyond the source'
       end
@@ -370,6 +408,7 @@ module BinData
       ensure_access
       check_count(count)
       align_byte
+      mark_position
       read_bytes(count)
     end
 
@@ -381,6 +420,7 @@ module BinData
       check_bits(nbits, order)
       align_byte if @bit_order != order
       @bit_order = order
+      mark_position
       result = 0
       consumed = 0
       while consumed < nbits
@@ -414,8 +454,14 @@ module BinData
       check_count(count)
       result = ''.b
       while result.bytesize < count
-        chunk = @source.read(count - result.bytesize)
-        @context.consume_bytes(chunk.bytesize)
+        if @lookahead.empty?
+          chunk = @source.read(count - result.bytesize)
+          @context.consume_bytes(chunk.bytesize)
+        else
+          # A lookahead byte was charged when physically fetched. Consuming
+          # its buffered copy advances position without charging it again.
+          chunk = @lookahead.shift
+        end
         move_to(@offset + chunk.bytesize)
         result << chunk
       end
@@ -427,8 +473,31 @@ module BinData
     def eof?
       ensure_access
       return remaining == 0 unless @length.nil?
+      return false unless @lookahead.empty?
       return true if @source.observed_eof?
       raise CapabilityError, 'EOF is unknown on this unbounded stream'
+    end
+
+    # Unlike byte-oriented eof?, this accounts for buffered packed bits and can
+    # probe an unknown-size stream. A probe reserves budget for at most one byte;
+    # an empty EOF result consumes none. Exact-budget unknown streams therefore
+    # need a known bound or one byte of probing headroom.
+    def at_end?
+      ensure_access
+      return false if @bit_used > 0
+      return remaining == 0 unless @length.nil?
+      return false unless @lookahead.empty?
+      return true if @source.observed_eof?
+      @context.check_bytes(1)
+      begin
+        byte = @source.read(1)
+      rescue TruncatedError => error
+        raise error unless @source.observed_eof?
+        return true
+      end
+      @context.consume_bytes(byte.bytesize)
+      @lookahead << byte
+      false
     end
 
     def seekable?
@@ -441,6 +510,7 @@ module BinData
       ensure_access
       check_count(count)
       align_byte
+      mark_position
       left = count
       while left > 0
         chunk = left > 4096 ? 4096 : left
@@ -460,12 +530,24 @@ module BinData
       TruncatedError
     end
 
+    def check_count(count)
+      unless count.is_a?(::Integer) && count >= 0
+        raise DecodeError, 'byte length must be a nonnegative Integer'
+      end
+      cached = @lookahead && !@lookahead.empty? ? 1 : 0
+      @context.check_bytes(count > cached ? count - cached : 0)
+      if !@length.nil? && count > @length - @offset
+        raise cursor_error, "need #{count} bytes with #{@length - @offset} remaining in region"
+      end
+    end
+
     def seek_end
       @length
     end
 
     def seek_to(position)
       @source.seek(@start + position)
+      @lookahead.clear
     end
 
     def finish_remaining
@@ -475,9 +557,11 @@ module BinData
     def make_child(length)
       check_child(length)
       align_byte
+      mark_position
       child = self.class.allocate
       child.send(:initialize_cursor, @context, length, @start + @offset, self)
       child.instance_variable_set(:@source, @source)
+      child.instance_variable_set(:@lookahead, @lookahead)
       @child = child
       child
     end
@@ -511,6 +595,7 @@ module BinData
       raise TypeError, 'write expects a String of bytes' unless bytes.is_a?(::String)
       check_count(bytes.bytesize)
       align_byte
+      mark_position
       write_bytes(bytes)
     end
 
@@ -528,6 +613,7 @@ module BinData
       end
       align_byte if @bit_order != order
       @bit_order = order
+      mark_position
       if order == :big
         index = digits.bytesize - 1
         count = nbits % 8
@@ -630,6 +716,7 @@ module BinData
     def make_child(length)
       check_child(length)
       align_byte
+      mark_position
       child = self.class.allocate
       child.send(:initialize_cursor, @context, length, @start + @offset, self)
       child.instance_variable_set(:@buffer, @buffer)

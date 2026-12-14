@@ -158,6 +158,8 @@ if ARGV[0] == "--worker"
   end
   require_relative 'upstream_features'
   results.concat(FeatureDifferential.run)
+  require_relative 'upstream_array_layout'
+  results.concat(ArrayLayoutDifferential.run)
   puts JSON.generate({
     "implementation" => implementation,
     "version" => BinData.const_defined?(:VERSION) ? BinData::VERSION : "unknown",

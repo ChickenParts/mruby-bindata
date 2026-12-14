@@ -1,18 +1,19 @@
 # Feature implementation validation
 
-Validated on December 14, 2026 for the P0 bitfield, parameter, compound and
-custom primitive feature batch, including the earlier type and I/O foundations.
+Validated on December 14, 2026 for the P0 array and layout feature batch,
+including the earlier integer, bitfield, parameter, compound, primitive and
+bounded I/O foundations.
 
 ## Runtime matrix
 
 | Runtime | Shared library tests | Entire linked mrbtest suite | Packet example |
 | --- | ---: | --- | --- |
-| CRuby 3.3.6, pure Ruby codec | 256 cases / 2,417 checks | Not applicable | Passed |
-| mruby 3.4.0 | 268 groups / 2,627 checks | 1,095 passed, 2 skipped, 0 failed/crashed | Passed |
-| mruby 4.1.1 | 268 groups / 2,627 checks | 1,325 passed, 14 skipped, 0 failed/crashed | Passed |
-| mruby 4.1.1, `MRB_INT32` + `MRB_UTF8_STRING` | 268 groups / 2,627 checks | 1,381 passed, 8 skipped, 0 failed/crashed | Passed |
+| CRuby 3.3.6, pure Ruby codec | 337 cases / 3,021 checks | Not applicable | Passed |
+| mruby 3.4.0 | 349 groups / 3,231 checks | 1,176 passed, 2 skipped, 0 failed/crashed | Passed |
+| mruby 4.1.1 | 349 groups / 3,231 checks | 1,406 passed, 14 skipped, 0 failed/crashed | Passed |
+| mruby 4.1.1, `MRB_INT32` + `MRB_UTF8_STRING` | 349 groups / 3,231 checks | 1,462 passed, 8 skipped, 0 failed/crashed | Passed |
 
-The mruby library groups comprise the same 256 behavioral cases plus 12 groups
+The mruby library groups comprise the same 337 behavioral cases plus 12 groups
 exercising the native binding. The check totals were recorded with the shared
 assertion harness in the real VMs. Final compiled `mrbtest` builds also passed
 on all three configurations. Skips belong to upstream tests for optional VM
@@ -25,10 +26,11 @@ physical 32-bit CPU or cross-ABI test.
 
 ## Independent evidence
 
-* All **296 differential cases** pass against upstream BinData 3.0.1, checking
+* All **333 differential cases** pass against upstream BinData 3.0.1, checking
   assigned values, bytes, decoded snapshots, and sizes. The earlier 89 fixtures
   remain, with 188 bitfield cases and 19 compound/custom-primitive/parameter
-  cases. Local and upstream implementations run in separate CRuby processes.
+  cases, and 37 array/byte-array/layout cases. Local and upstream implementations
+  run in separate CRuby processes.
   One documented difference is checked explicitly: the mixed bit-order fixture
   emits `a0 15 aa a3` in both libraries, but upstream reports size 3 while this
   implementation reports the actual size 4. Other compared results agree.
@@ -81,6 +83,25 @@ The original conformance and regression tests remain. Added cases cover:
 * Inherited mandatory/optional/default parameters, scalar parameter wrappers,
   parent rebinding after reads/copies, nested array indices, deferred assertions,
   missing/forward/cyclic references, and field/parameter name collisions.
+* Sentinel arrays with included terminators, prefix/index/element context,
+  standalone and embedded parameter scopes, explicit count-resizing opt-in,
+  clean EOF versus partial elements, and zero-progress rejection. Packed EOF
+  writes must finish at a complete byte boundary.
+* Standalone typed arrays and compact byte arrays, explicit growth and removal,
+  shifted parent/index bindings, retained Choice alternatives, frozen binary
+  backing storage, detached snapshots, NUL/high bytes, and byte overflow policies.
+* Unknown-size EOF lookahead, exact byte budgets and probing headroom, shared
+  region lookahead, no-op versus real seeks, malformed source results, and
+  preservation of source exceptions on minimal mruby builds.
+* Named/unnamed padding, arbitrary positive alignment boundaries, verified fill,
+  absolute/record-relative targets, partial-bit origins, and checked padding
+  before allocation, I/O or cursor alignment.
+* Actual field byte/bit positions, custom primitive first-I/O positions,
+  transactional read metadata, skipped/future fields, stale-layout rejection,
+  mutable-value refresh, and temporary nested size measurements that preserve
+  enclosing positions while keeping their own descendant positions queryable.
+* Explicit `skip` DSL dispatch in records, primitives, choices and compound
+  declaration blocks when the embedding host also defines a `skip` helper.
 
 ## Runtime-specific integer regressions
 
@@ -101,8 +122,9 @@ Use the commands in [README](../README.md) and [the CI workflow](../.github/work
 Changing an mruby build's gem composition or integer configuration requires a
 clean build directory to avoid stale generated presymbol tables.
 
-This evidence covers the implemented byte/bit types, compound declarations,
-parameter resolver, custom primitive hooks and bounded I/O. It does not claim
+This evidence covers the implemented byte/bit types, array modes and values,
+compound declarations, layout/positions, parameter resolver, custom primitive
+hooks and bounded I/O. It does not claim
 complete upstream parity, every compound DSL form, direct seekable output
 streams, transformations, a C record generator, production fuzzing coverage,
 or measured performance improvements. Remaining
