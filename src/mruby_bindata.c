@@ -16,8 +16,8 @@ get_width(mrb_state *mrb, mrb_value value)
     mrb_raise(mrb, E_TYPE_ERROR, "integer width must be an Integer");
   }
   width = mrb_integer(value);
-  if (width != 1 && width != 2 && width != 4 && width != 8) {
-    mrb_raise(mrb, E_ARGUMENT_ERROR, "integer width must be 1, 2, 4 or 8 bytes");
+  if (width < 1 || width > 8) {
+    mrb_raise(mrb, E_ARGUMENT_ERROR, "integer width must be in 1..8 bytes");
   }
   return (size_t)width;
 }

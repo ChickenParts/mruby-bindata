@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const size_t widths[] = {1, 2, 4, 8};
+static const size_t widths[] = {1, 2, 3, 4, 5, 6, 7, 8};
 static const bd_byte_order orders[] = {BD_LITTLE_ENDIAN, BD_BIG_ENDIAN};
 
 static void
@@ -44,8 +44,16 @@ test_integer_vectors(void)
   static const uint8_t one[] = {0xef};
   static const uint8_t two_le[] = {0xef, 0xcd};
   static const uint8_t two_be[] = {0xcd, 0xef};
+  static const uint8_t three_le[] = {0xef, 0xcd, 0xab};
+  static const uint8_t three_be[] = {0xab, 0xcd, 0xef};
   static const uint8_t four_le[] = {0xef, 0xcd, 0xab, 0x89};
   static const uint8_t four_be[] = {0x89, 0xab, 0xcd, 0xef};
+  static const uint8_t five_le[] = {0xef, 0xcd, 0xab, 0x89, 0x67};
+  static const uint8_t five_be[] = {0x67, 0x89, 0xab, 0xcd, 0xef};
+  static const uint8_t six_le[] = {0xef, 0xcd, 0xab, 0x89, 0x67, 0x45};
+  static const uint8_t six_be[] = {0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+  static const uint8_t seven_le[] = {0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23};
+  static const uint8_t seven_be[] = {0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
   static const uint8_t eight_le[] = {0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01};
   static const uint8_t eight_be[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
   static const uint8_t ascii_data[] = {0x44, 0x41, 0x54, 0x41};
@@ -57,8 +65,16 @@ test_integer_vectors(void)
   check_vector(UINT64_C(0xef), 1, BD_BIG_ENDIAN, one);
   check_vector(UINT64_C(0xcdef), 2, BD_LITTLE_ENDIAN, two_le);
   check_vector(UINT64_C(0xcdef), 2, BD_BIG_ENDIAN, two_be);
+  check_vector(UINT64_C(0xabcdef), 3, BD_LITTLE_ENDIAN, three_le);
+  check_vector(UINT64_C(0xabcdef), 3, BD_BIG_ENDIAN, three_be);
   check_vector(UINT64_C(0x89abcdef), 4, BD_LITTLE_ENDIAN, four_le);
   check_vector(UINT64_C(0x89abcdef), 4, BD_BIG_ENDIAN, four_be);
+  check_vector(UINT64_C(0x6789abcdef), 5, BD_LITTLE_ENDIAN, five_le);
+  check_vector(UINT64_C(0x6789abcdef), 5, BD_BIG_ENDIAN, five_be);
+  check_vector(UINT64_C(0x456789abcdef), 6, BD_LITTLE_ENDIAN, six_le);
+  check_vector(UINT64_C(0x456789abcdef), 6, BD_BIG_ENDIAN, six_be);
+  check_vector(UINT64_C(0x23456789abcdef), 7, BD_LITTLE_ENDIAN, seven_le);
+  check_vector(UINT64_C(0x23456789abcdef), 7, BD_BIG_ENDIAN, seven_be);
   check_vector(UINT64_C(0x0123456789abcdef), 8, BD_LITTLE_ENDIAN, eight_le);
   check_vector(UINT64_C(0x0123456789abcdef), 8, BD_BIG_ENDIAN, eight_be);
   check_vector(UINT64_C(0x41544144), 4, BD_LITTLE_ENDIAN, ascii_data);
@@ -109,7 +125,7 @@ test_truncation_and_sticky_errors(void)
 static void
 test_argument_and_range_errors(void)
 {
-  static const size_t invalid_widths[] = {0, 3, 5, 7, 9, SIZE_MAX};
+  static const size_t invalid_widths[] = {0, 9, SIZE_MAX};
   uint8_t buffer[16], original[16];
   uint64_t value = 123;
   bd_reader reader;
@@ -126,7 +142,7 @@ test_argument_and_range_errors(void)
     assert(bd_write_uint(&writer, invalid_widths[i], BD_BIG_ENDIAN, 0) == BD_INVALID_ARGUMENT);
     assert(writer.position == 0);
   }
-  for (i = 0; i < 3; ++i) {
+  for (i = 0; i < sizeof widths / sizeof widths[0] - 1; ++i) {
     bd_writer_init(&writer, buffer, sizeof buffer);
     assert(bd_write_uint(&writer, widths[i], BD_LITTLE_ENDIAN,
                          UINT64_C(1) << (widths[i] * 8)) == BD_OUT_OF_RANGE);

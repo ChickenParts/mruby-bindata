@@ -1,0 +1,464 @@
+# Immutable type descriptors shared by record fields, arrays and scalar values.
+module BinData
+  @types = {}
+
+  def self.register(name, klass)
+    valid_class = klass.is_a?(Class) && (klass < Record || (const_defined?(:Scalar) && klass < Scalar))
+    unless name.is_a?(Symbol) && valid_class
+      raise SchemaError, 'register expects a Symbol and a Record or Scalar subclass'
+    end
+    if Record::INTEGER_TYPES[name] || [:integer, :uint, :int, :string, :stringz, :array, :record, :rest, :buffer, :count_bytes_remaining].include?(name)
+      raise SchemaError, "type #{name} is built in"
+    end
+    if @types[name] && @types[name] != klass
+      raise SchemaError, "type #{name} is already registered"
+    end
+    @types[name] = klass
+    klass
+  end
+
+  def self.lookup(name)
+    @types[name]
+  end
+
+  def self.type(spec, options = {}, defaults = {}, depth = 0)
+    raise SchemaError, 'type nesting is too deep' if depth >= 64
+    raise SchemaError, 'type options must be a Hash' unless options.is_a?(::Hash)
+    if spec.is_a?(::Array)
+      unless spec.length == 2 && spec[1].is_a?(::Hash)
+        raise SchemaError, 'parameterized types use [type, options]'
+      end
+      return type(spec[0], spec[1].merge(options), defaults, depth + 1)
+    end
+    if spec.is_a?(Type)
+      raise SchemaError, 'a prepared descriptor does not accept more options' unless options.empty?
+      return spec
+    end
+    if spec.is_a?(Class)
+      if spec < Record
+        return RecordType.new(options.merge(:type => spec), defaults)
+      elsif const_defined?(:Scalar) && spec < Scalar
+        return spec.descriptor(options, defaults)
+      end
+      raise SchemaError, 'type classes must derive from Record or Scalar'
+    end
+    raise SchemaError, 'type must be a Symbol, class, descriptor, or [type, options]' unless spec.is_a?(Symbol)
+    registered = lookup(spec)
+    return type(registered, options, defaults, depth + 1) if registered
+    integer = Record::INTEGER_TYPES[spec]
+    return IntegerType.new(options, defaults, integer) if integer
+    case spec
+    when :integer, :uint, :int
+      if spec == :uint || spec == :int
+        if options.key?(:signed) && options[:signed] != (spec == :int)
+          raise SchemaError, 'signed conflicts with the explicit integer type'
+        end
+        options = options.merge(:signed => spec == :int)
+      end
+      IntegerType.new(options, defaults)
+    when :string then StringType.new(options, defaults)
+    when :stringz then StringzType.new(options, defaults)
+    when :record then RecordType.new(options, defaults)
+    when :array then ArrayType.new(options, defaults, depth)
+    when :rest then RestType.new(options, defaults)
+    when :count_bytes_remaining then RemainingType.new(options, defaults)
+    when :buffer then BufferType.new(options, defaults, depth)
+    else raise SchemaError, "unknown type #{spec}"
+    end
+  end
+
+  class Type
+    attr_reader :kind, :options, :bits, :signed, :endian, :type
+
+    def initialize(kind, options, allowed)
+      @kind = kind
+      @bits, @signed, @endian, @type = nil, false, nil, nil
+      raise SchemaError, 'type options must be a Hash' unless options.is_a?(::Hash)
+      common = [:initial_value, :value, :assert]
+      options.each_key do |key|
+        raise SchemaError, "unsupported #{kind} option #{key}" unless (allowed + common).include?(key)
+      end
+      if options.key?(:initial_value) && options.key?(:value)
+        raise SchemaError, 'initial_value and value are mutually exclusive'
+      end
+      if [:record, :array, :buffer].include?(kind) && options.key?(:value)
+        raise SchemaError, 'value is supported only on scalar fields'
+      end
+      @options = options.dup
+    end
+
+    def finish
+      @options.freeze
+      freeze
+    end
+
+    def validate_references(seen, names)
+      [:length, :read_length, :initial_length, :max_length].each do |key|
+        next unless @options.key?(key)
+        expression = @options[key]
+        if expression.is_a?(Symbol)
+          raise SchemaError, "#{key} must refer to an earlier field" unless seen[expression]
+        elsif !expression.is_a?(Proc) && !(expression.is_a?(::Integer) && expression >= 0)
+          raise SchemaError, "#{key} must be a nonnegative Integer, field Symbol, or Proc"
+        end
+      end
+      @type.validate_references(seen, names) if @type.is_a?(Type)
+    end
+
+    def length(owner, key, error_class = DecodeError)
+      count = owner.evaluate_parameter(@options[key])
+      unless count.is_a?(::Integer) && count >= 0
+        raise error_class, "#{key} must be a nonnegative Integer"
+      end
+      count
+    end
+
+    def normalize_cached(value, owner, context = nil)
+      value
+    end
+
+    def computed?
+      @options.key?(:value)
+    end
+
+    def computed_value(owner)
+      normalize(owner.evaluate_parameter(@options[:value]), owner)
+    end
+
+    def default(owner, context = nil)
+      if @options.key?(:initial_value)
+        initial = owner.evaluate_parameter(@options[:initial_value])
+        normalize(owner.copy_type_default(initial, context), owner)
+      elsif @options.key?(:value)
+        normalize(owner.evaluate_parameter(@options[:value]), owner)
+      else
+        default_value(owner, context)
+      end
+    end
+
+    def read_checked(owner, reader, context)
+      value = read(owner, reader, context)
+      owner.defer_type_validation(self, value) if @options.key?(:assert) || @options.key?(:value)
+      value
+    end
+
+    def write_checked(owner, value, writer, context)
+      check_value(owner, value, EncodeError)
+      write(owner, value, writer, context)
+    end
+
+    def check_value(owner, value, error_class)
+      if @options.key?(:assert)
+        expected = @options[:assert]
+        comparison = if value.is_a?(::Array) || value.is_a?(::Hash)
+          Context.new(owner.type_context.limits)
+        end
+        valid = expected.is_a?(Proc) ? owner.instance_exec(value, &expected) : Codec.values_equal?(value, expected, comparison)
+        raise error_class, 'type assertion failed' unless valid
+      end
+      if @options.key?(:value) && !Codec.values_equal?(value, normalize(owner.evaluate_parameter(@options[:value]), owner))
+        raise error_class, 'array or buffer value does not match its computed value'
+      end
+    end
+  end
+
+  class IntegerType < Type
+    attr_reader :overflow
+
+    def initialize(options, defaults, spec = nil)
+      super(:integer, options, [:bits, :signed, :endian, :overflow])
+      @bits = spec ? spec[0] : @options[:bits]
+      @signed = spec ? spec[1] : (@options.key?(:signed) ? @options[:signed] : false)
+      @endian = (spec && spec[2]) || (@options.key?(:endian) ? @options[:endian] : defaults[:endian])
+      @endian = :little if @bits == 8 && @endian.nil? && !@options.key?(:endian)
+      @overflow = (@options.key?(:overflow) ? @options[:overflow] : (defaults.key?(:overflow) ? defaults[:overflow] : :raise))
+      if spec && @options.key?(:bits)
+        begin
+          Codec.validate_integer_width(@options[:bits])
+        rescue ArgumentError, TypeError => error
+          raise SchemaError, error.message
+        end
+      end
+      if spec && ((@options.key?(:bits) && @options[:bits] != @bits) ||
+                  (@options.key?(:signed) && @options[:signed] != @signed) ||
+                  (spec[2] && @options.key?(:endian) && @options[:endian] != spec[2]))
+        raise SchemaError, 'integer parameters conflict with the explicit type'
+      end
+      begin
+        Codec.validate_integer_width(@bits)
+        Codec.validate_integer_sign(@signed)
+        Codec.validate_integer_order(@endian)
+        Codec.validate_overflow(@overflow)
+      rescue ArgumentError, TypeError => error
+        raise SchemaError, error.message
+      end
+      finish
+    end
+
+    def default_value(owner, context = nil); 0; end
+
+    def normalize(value, owner)
+      value = value.snapshot if BinData.const_defined?(:Scalar) && value.is_a?(Scalar)
+      Codec.normalize_integer(value, @bits, @signed, @overflow)
+    end
+
+    def normalize_cached(value, owner, context = nil); normalize(value, owner); end
+
+    def read(owner, reader, context)
+      Codec.decode_integer(reader.read(@bits / 8), @bits, @signed, @endian)
+    end
+
+    def write(owner, value, writer, context)
+      context.check_bytes(@bits / 8)
+      writer.write(Codec.encode_integer(normalize(value, owner), @bits, @signed, @endian))
+    end
+  end
+
+  class StringType < Type
+    def initialize(options, defaults)
+      super(:string, options, [:length, :read_length])
+      if @options.key?(:length) == @options.key?(:read_length)
+        raise SchemaError, 'string requires exactly one of length or read_length'
+      end
+      finish
+    end
+
+    def default_value(owner, context = nil); ''.b; end
+    def normalize(value, owner); Codec.binary(value); end
+
+    def read(owner, reader, context)
+      reader.read(length(owner, @options.key?(:length) ? :length : :read_length))
+    end
+
+    def write(owner, value, writer, context)
+      value = normalize(value, owner)
+      count = length(owner, @options.key?(:length) ? :length : :read_length, EncodeError)
+      context.check_bytes(count)
+      raise EncodeError, "expected #{count} string bytes, got #{value.bytesize}" unless Codec.values_equal?(value.bytesize, count)
+      writer.write(value)
+    end
+  end
+
+  class StringzType < Type
+    def initialize(options, defaults)
+      super(:stringz, options, [:max_length])
+      finish
+    end
+
+    def default_value(owner, context = nil); ''.b; end
+    def normalize(value, owner); Codec.binary(value); end
+
+    def read(owner, reader, context)
+      maximum = @options.key?(:max_length) ? length(owner, :max_length) : nil
+      result = ''.b
+      loop do
+        raise DecodeError, 'no NUL within max_length' if maximum && result.bytesize >= maximum
+        byte = reader.read(1)
+        break if byte.getbyte(0) == 0
+        result << byte
+      end
+      result
+    end
+
+    def write(owner, value, writer, context)
+      value = normalize(value, owner)
+      raise EncodeError, 'stringz contains an embedded NUL' if value.include?("\0")
+      if @options.key?(:max_length) && value.bytesize + 1 > length(owner, :max_length, EncodeError)
+        raise EncodeError, 'stringz exceeds max_length including NUL'
+      end
+      context.check_bytes(value.bytesize + 1)
+      writer.write(value)
+      writer.write("\0")
+    end
+  end
+
+  class RecordType < Type
+    def initialize(options, defaults)
+      super(:record, options, [:type])
+      @type = @options[:type]
+      raise SchemaError, 'record requires a Record subclass' unless @type.is_a?(Class) && @type < Record
+      finish
+    end
+
+    def default_value(owner, context = nil)
+      (context || owner.type_context).record { @type.new }
+    end
+
+    def normalize(value, owner)
+      return value if value.is_a?(@type)
+      raise TypeError, 'record requires its declared class or a Hash' unless value.is_a?(::Hash)
+      @type.new(value)
+    end
+
+    def normalize_cached(value, owner, context = nil); normalize(value, owner); end
+
+    def read(owner, reader, context); @type.new.decode_record(reader, context); end
+    def write(owner, value, writer, context); normalize(value, owner).encode_record(writer, context); end
+  end
+
+  class ArrayType < Type
+    def initialize(options, defaults, depth)
+      super(:array, options, [:type, :initial_length])
+      unless @options[:type] && @options.key?(:initial_length)
+        raise SchemaError, 'array requires type and initial_length'
+      end
+      @type = BinData.type(@options[:type], {}, defaults, depth + 1)
+      # Keep schema metadata independent of the caller's mutable [type, options].
+      @options[:type] = @type
+      finish
+    end
+
+    def default_value(owner, context = nil)
+      unless context
+        active = owner.type_context
+        limits = active.limits.merge(:max_total_elements => active.remaining_elements, :max_depth => active.remaining_depth)
+        context = Context.new(limits)
+      end
+      context.record do
+        count = length(owner, :initial_length)
+        context.array(count)
+        result = []
+        count.times { result << @type.default(owner, context) }
+        result
+      end
+    end
+
+    def normalize(value, owner)
+      raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
+      context = owner.active_type_context
+      context.check_array(value.length) if context
+      value.map { |item| @type.normalize(item, owner) }
+    end
+
+    def normalize_cached(value, owner, context = nil)
+      raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
+      if context.nil? && owner.active_type_context
+        active = owner.active_type_context
+        context = Context.new(active.limits.merge(:max_total_elements => active.remaining_elements))
+      end
+      if context
+        context.record do
+          context.array(value.length)
+          normalize_items(value, owner, context)
+        end
+      else
+        normalize_items(value, owner, nil)
+      end
+      value
+    end
+
+    def normalize_items(value, owner, context)
+      value.each_with_index do |item, index|
+        normalized = @type.normalize_cached(item, owner, context)
+        if value.frozen?
+          # Older mruby numeric identity can truncate a bigint when comparing
+          # it with a native Integer. Compare exact decimal values in this
+          # uncommon frozen case; writable arrays always receive normalization.
+          unchanged = if item.is_a?(::Integer) && normalized.is_a?(::Integer)
+            item.to_s == normalized.to_s
+          else
+            normalized.equal?(item)
+          end
+          value[index] = normalized unless unchanged
+        else
+          value[index] = normalized
+        end
+      end
+    end
+
+    def read(owner, reader, context)
+      context.record do
+        count = length(owner, :initial_length)
+        context.array(count)
+        result = []
+        count.times { result << @type.read_checked(owner, reader, context) }
+        result
+      end
+    end
+
+    def write(owner, value, writer, context)
+      raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
+      context.record do
+        count = length(owner, :initial_length, EncodeError)
+        raise EncodeError, 'array count mismatch' unless Codec.values_equal?(value.length, count)
+        context.array(count)
+        value.each { |item| @type.write_checked(owner, item, writer, context) }
+      end
+    end
+  end
+
+  class RestType < Type
+    def initialize(options, defaults)
+      super(:rest, options, [])
+      finish
+    end
+
+    def default_value(owner, context = nil); ''.b; end
+    def normalize(value, owner); Codec.binary(value); end
+    def read(owner, reader, context); reader.read_remaining; end
+    def write(owner, value, writer, context); writer.write(normalize(value, owner)); end
+  end
+
+  class RemainingType < Type
+    def initialize(options, defaults)
+      super(:count_bytes_remaining, options, [])
+      unless options.empty?
+        raise SchemaError, 'count_bytes_remaining is a read-derived value without options'
+      end
+      finish
+    end
+
+    def default_value(owner, context = nil); 0; end
+    def normalize(value, owner)
+      raise TypeError, 'remaining count must be a nonnegative Integer' unless value.is_a?(::Integer) && value >= 0
+      value
+    end
+    def read(owner, reader, context); reader.remaining; end
+    def write(owner, value, writer, context); nil; end
+  end
+
+  class BufferType < Type
+    def initialize(options, defaults, depth)
+      super(:buffer, options, [:type, :length, :exact])
+      unless @options[:type] && @options.key?(:length)
+        raise SchemaError, 'buffer requires type and length'
+      end
+      unless [true, false].include?((@options.key?(:exact) ? @options[:exact] : true))
+        raise SchemaError, 'buffer exact must be true or false'
+      end
+      @type = BinData.type(@options[:type], {}, defaults, depth + 1)
+      @options[:type] = @type
+      if @type.computed? && @options.key?(:initial_value)
+        raise SchemaError, 'a computed buffer cannot also have an initial_value'
+      end
+      finish
+    end
+
+    def default_value(owner, context = nil)
+      context ||= owner.type_context
+      context.record { @type.default(owner, context) }
+    end
+    def normalize(value, owner); @type.normalize(value, owner); end
+    def normalize_cached(value, owner, context = nil); @type.normalize_cached(value, owner, context); end
+    def computed?; @type.computed?; end
+    def computed_value(owner); @type.computed_value(owner); end
+
+    def read(owner, reader, context)
+      result = nil
+      context.record do
+        reader.with_region(length(owner, :length), :exact => (@options.key?(:exact) ? @options[:exact] : true)) do |region|
+          result = @type.read_checked(owner, region, context)
+        end
+      end
+      result
+    end
+
+    def write(owner, value, writer, context)
+      context.record do
+        writer.with_region(length(owner, :length, EncodeError), :exact => (@options.key?(:exact) ? @options[:exact] : true)) do |region|
+          @type.write_checked(owner, value, region, context)
+        end
+      end
+    end
+  end
+end
