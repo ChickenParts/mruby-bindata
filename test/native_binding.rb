@@ -31,9 +31,9 @@ if BinData.const_defined?(:Native)
   end
 
   assert('native decoder accepts byte slices at every alignment') do
-    parts = [0x4142, 0x4b57, 0, 0]
+    parts = [0x4144, 0x4154, 0, 0]
     8.times do |offset|
-      buffer = ("x" * offset + "BAWK" + "tail").b
+      buffer = ("x" * offset + "DATA" + "tail").b
       assert_equal parts, BinData::Native.decode_integer_parts(buffer.byteslice(offset, 4), 4, :little)
     end
   end
@@ -46,12 +46,12 @@ if BinData.const_defined?(:Native)
   end
 
   assert('native codecs do not mutate inputs') do
-    parts = [0x4142, 0x4b57, 0, 0].freeze
-    bytes = "BAWK".b.freeze
+    parts = [0x4144, 0x4154, 0, 0].freeze
+    bytes = "DATA".b.freeze
     assert_equal bytes, BinData::Native.encode_integer_parts(parts, 4, :little)
     assert_equal parts, BinData::Native.decode_integer_parts(bytes, 4, :little)
-    assert_equal [0x4142, 0x4b57, 0, 0], parts
-    assert_equal "BAWK".b, bytes
+    assert_equal [0x4144, 0x4154, 0, 0], parts
+    assert_equal "DATA".b, bytes
   end
 
   assert('native integer encoding rejects bad limb counts and types') do

@@ -9,23 +9,22 @@ Implemented in this repository:
   NUL-terminated strings, nested records, and arrays.
 * Defaults, computed scalar lengths, assertions, strict input/output validation,
   and cumulative resource budgets.
-* BAWK framing/payload examples, independent byte fixtures, upstream differential
+* Standalone framing/payload examples, independent byte fixtures, upstream differential
   checks, shared mruby/CRuby tests, and native sanitizer tests.
 
 The initial implementation deliberately exposes a manageable subset. A feature
 is added when a concrete format needs it and its encoding/decoding semantics
 can be tested independently of the implementation.
 
-## Next: finish the BAWK integration
+## Next: upstream feature parity
 
-Follow [the integration checklist](bawk.md). Keep the existing ChickenRPC schema
-model in charge of endpoints, opcodes, requests, responses, and dispatch. Use
-the serializer beneath it. The byte-array migration is a wire-format change
-that must be coordinated with the C receiver.
+See the [feature-parity tracker](https://github.com/ChickenParts/mruby-bindata/issues/1)
+for prioritized type-system, compound-layout, and advanced I/O work. Keep
+application-specific protocol definitions outside the generic library.
 
 ## C record generation
 
-Extend the existing generator, or build a small reusable emitter on a stable
+Build a small reusable emitter on a stable
 schema description. Begin with fixed integers and one bounded trailing byte
 field, generating C structures plus explicit encode/decode functions using the
 standalone cursor API. Validate Ruby-to-C and C-to-Ruby interoperability using
@@ -60,7 +59,6 @@ errors. Never silently route integers through Float or truncate them.
 
 ## Out of scope for this library
 
-Connection management, request correlation, authentication, window dispatch,
-object ownership, shared-memory allocation, and asset transfer policy belong
-to consumers such as ChickenRPC and BAWK. This library describes and validates
+Connection management, request correlation, authentication, dispatch,
+object ownership, and transport policy belong to application consumers. This library describes and validates
 bytes; a schema is trusted program code, not a sandbox for untrusted scripts.

@@ -48,7 +48,7 @@ test_integer_vectors(void)
   static const uint8_t four_be[] = {0x89, 0xab, 0xcd, 0xef};
   static const uint8_t eight_le[] = {0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01};
   static const uint8_t eight_be[] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
-  static const uint8_t bawk[] = {0x42, 0x41, 0x57, 0x4b};
+  static const uint8_t ascii_data[] = {0x44, 0x41, 0x54, 0x41};
   static const uint8_t zero[8] = {0};
   static const uint8_t maximum[8] = {255, 255, 255, 255, 255, 255, 255, 255};
   size_t w, o;
@@ -61,7 +61,7 @@ test_integer_vectors(void)
   check_vector(UINT64_C(0x89abcdef), 4, BD_BIG_ENDIAN, four_be);
   check_vector(UINT64_C(0x0123456789abcdef), 8, BD_LITTLE_ENDIAN, eight_le);
   check_vector(UINT64_C(0x0123456789abcdef), 8, BD_BIG_ENDIAN, eight_be);
-  check_vector(UINT64_C(0x4b574142), 4, BD_LITTLE_ENDIAN, bawk);
+  check_vector(UINT64_C(0x41544144), 4, BD_LITTLE_ENDIAN, ascii_data);
 
   for (w = 0; w < sizeof widths / sizeof widths[0]; ++w) {
     uint64_t max = widths[w] == 8 ? UINT64_MAX : (UINT64_C(1) << (widths[w] * 8)) - 1;

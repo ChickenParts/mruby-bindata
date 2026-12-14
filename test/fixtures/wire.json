@@ -22,7 +22,7 @@
   {"name":"uint16_array","kind":"array","values":[4660,43981,0],"hex":"3412cdab0000"},
   {"name":"empty_uint16_array","kind":"array","values":[],"hex":""},
   {"name":"nested_point","kind":"nested","value":{"x":-1,"y":2},"hex":"07ffffffff02000000"},
-  {"name":"bawk_handshake_frame","kind":"frame","opcode":0,"data_hex":"4241574b","hex":"00000000040000004241574b"},
-  {"name":"bawk_binary_event_frame","kind":"frame","opcode":7,"data_hex":"410042","hex":"0700000003000000410042"},
-  {"name":"bawk_create_window","kind":"window","value":{"x":10,"y":20,"w":640,"h":480,"flags":16909060},"title_hex":"410042","hex":"0a0014008002e001040302010300410042"}
+  {"name":"ascii_packet","kind":"packet","tag":1,"payload_hex":"44415441","hex":"01000400000044415441"},
+  {"name":"binary_packet","kind":"packet","tag":7,"payload_hex":"410042","hex":"070003000000410042"},
+  {"name":"archive_entry","kind":"archive_entry","value":{"version":1,"entry_id":287454020,"category":7,"timestamp":16909060},"label_hex":"410042","hex":"0100443322110700040302010300410042"}
 ]

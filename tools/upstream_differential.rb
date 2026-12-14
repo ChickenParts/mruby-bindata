@@ -58,23 +58,25 @@ def build_case(test_case, implementation)
       klass.record(:position, type: DifferentialPoint)
     end
     values = { tag: 7, position: test_case.fetch("value").transform_keys(&:to_sym) }
-  when "frame"
-    data = from_hex(test_case.fetch("data_hex"))
+  when "packet"
+    payload = from_hex(test_case.fetch("payload_hex"))
     klass.endian(:little)
-    klass.uint32(:opcode)
-    klass.uint32(:data_len)
-    klass.string(:data, read_length: :data_len)
-    values = { opcode: test_case.fetch("opcode"), data_len: data.bytesize, data: data }
-  when "window"
-    title = from_hex(test_case.fetch("title_hex"))
+    klass.uint16(:kind)
+    klass.uint32(:payload_len)
+    klass.string(:payload, read_length: :payload_len)
+    values = { kind: test_case.fetch("tag"), payload_len: payload.bytesize, payload: payload }
+  when "archive_entry"
+    label = from_hex(test_case.fetch("label_hex"))
     klass.endian(:little)
-    [:x, :y, :w, :h].each { |name| klass.uint16(name) }
-    klass.uint32(:flags)
-    klass.uint16(:title_len)
-    klass.string(:title, read_length: :title_len)
+    klass.uint16(:version)
+    klass.uint32(:entry_id)
+    klass.uint16(:category)
+    klass.uint32(:timestamp)
+    klass.uint16(:label_len)
+    klass.string(:label, read_length: :label_len)
     values = test_case.fetch("value").transform_keys(&:to_sym)
-    values[:title_len] = title.bytesize
-    values[:title] = title
+    values[:label_len] = label.bytesize
+    values[:label] = label
   else
     raise "unknown fixture kind"
   end

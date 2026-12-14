@@ -1,8 +1,7 @@
 # mruby-bindata
 
 Binary records for mruby, using a familiar BinData-style Ruby DSL and a small,
-portable C codec. BAWK's existing ChickenRPC schemas are the first compatibility target;
-the library has no window-system, transport, or RPC dependency.
+portable C codec. The library has no application-specific or transport dependencies.
 
 This is an independent implementation of a **documented subset** of
 [BinData](https://github.com/dmendel/bindata). It is not a drop-in replacement
@@ -141,22 +140,22 @@ must implement blocking `read(n)` / `write(bytes)`; short operations are retried
 EOF is checked, and a write that makes no progress is rejected. Nonblocking
 socket readiness and frame buffering belong to the application.
 
-## BAWK
+## Example: framed records
 
-[examples/bawk.rb](examples/bawk.rb) implements the existing client envelope
-(`uint32 opcode`, `uint32 data_len`, payload), connect records, window creation,
-and an mruby command record. Run it with:
+[examples/packet.rb](examples/packet.rb) demonstrates a standalone binary packet
+containing a length-delimited archive entry. It is an illustrative format, not
+a specification for an existing protocol. Run it with:
 
 ```sh
-ruby -Ilib examples/bawk.rb
+ruby -Ilib examples/packet.rb
 # Or, with this gem compiled into mruby:
-mruby examples/bawk.rb
+mruby examples/packet.rb
 ```
 
-BAWK's original generator maps `:byte_array` to `stringz` with a `read_length`
-option. That combination does not describe length-delimited arbitrary bytes in
-upstream BinData. The example uses `string` and `bytesize` instead. This is an
-explicit protocol migration; see [the BAWK integration notes](docs/bawk.md).
+Use `string` with a byte count for arbitrary payloads, and `stringz` only for
+NUL-terminated text. For C interoperability, the standalone cursor API encodes
+and decodes explicit widths and byte orders without relying on native structure
+layout. Framing, dispatch, and nonblocking transport policy belong to consumers.
 
 ## Test
 
@@ -194,7 +193,7 @@ on a physical 32-bit CPU.
 * `src/mruby_bindata.c`: mruby binding using 16-bit limbs, independent of
   mruby's internal bigint representation.
 * `test/`: shared behavior tests and independent binary fixtures.
-* `docs/`: compatibility contract, BAWK migration, and development roadmap.
+* `docs/`: compatibility contract, validation, and development roadmap.
 
 The C cursor API is usable without a Ruby VM. The DSL currently executes in Ruby;
 it does not compile entire records into native descriptors. C record generation,

@@ -25,7 +25,7 @@ jobs:
       - run: rake test
       - run: BINDATA_UPSTREAM_LIB="$GITHUB_WORKSPACE/build/upstream-bindata/lib" rake differential
       - run: rake sanitize
-      - run: ruby -Ilib examples/bawk.rb
+      - run: ruby -Ilib examples/packet.rb
 
   mruby:
     name: mruby ${{ matrix.version }} / ${{ matrix.mode }}
@@ -66,5 +66,5 @@ jobs:
           BINDATA_INT32: ${{ matrix.int32 }}
           BINDATA_UTF8: ${{ matrix.utf8 }}
         run: MRUBY_CONFIG="$GITHUB_WORKSPACE/build_config/ci.rb" ruby minirake all test
-      - name: Run BAWK framing example in mruby
-        run: build/mruby/bin/mruby examples/bawk.rb
+      - name: Run packet example in mruby
+        run: build/mruby/bin/mruby examples/packet.rb

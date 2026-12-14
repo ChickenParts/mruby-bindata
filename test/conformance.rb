@@ -54,15 +54,14 @@ module BinDataConformance
     array :points, type: Point, initial_length: :count
   end
 
-  class CreateWindow < BinData::Record
+  class ArchiveEntry < BinData::Record
     endian :little
-    uint16 :x
-    uint16 :y
-    uint16 :w
-    uint16 :h
-    uint32 :flags
-    uint16 :title_len, value: -> { title.bytesize }
-    string :title, read_length: :title_len
+    uint16 :version
+    uint32 :entry_id
+    uint16 :category
+    uint32 :timestamp
+    uint16 :label_len, value: -> { label.bytesize }
+    string :label, read_length: :label_len
   end
 
   class Parent < BinData::Record
@@ -363,7 +362,7 @@ assert("stringz distinguishes end of input from a missing bounded terminator") d
   assert_raise(BinData::DecodeError) { bounded.read("abc\0") }
 end
 
-assert("stringz rejects read_length so BAWK's old byte-array mapping is visible") do
+assert("stringz rejects read_length because it is a terminator-based type") do
   assert_raise(BinData::SchemaError) do
     Class.new(BinData::Record) { stringz :data, read_length: 3 }.new
   end
@@ -496,19 +495,19 @@ assert("unknown input fields are rejected") do
   assert_raise(ArgumentError) { klass.new[:nubmer] = 1 }
 end
 
-assert("every truncated prefix of a BAWK CreateWindow payload is rejected") do
-  bytes = BinDataConformance.bytes("0a0014008002e001040302010300410042")
+assert("every truncated prefix of a length-delimited archive entry is rejected") do
+  bytes = BinDataConformance.bytes("0100443322110700040302010300410042")
   index = 0
   while index < bytes.bytesize
     assert_raise(BinData::TruncatedError) do
-      BinDataConformance::CreateWindow.read(bytes.byteslice(0, index))
+      BinDataConformance::ArchiveEntry.read(bytes.byteslice(0, index))
     end
     index += 1
   end
-  obj = BinDataConformance::CreateWindow.read_exact(bytes)
-  assert_equal 640, obj.w
-  assert_equal 480, obj.h
-  assert_equal BinDataConformance.bytes("410042"), obj.title
+  obj = BinDataConformance::ArchiveEntry.read_exact(bytes)
+  assert_equal 0x11223344, obj.entry_id
+  assert_equal 7, obj.category
+  assert_equal BinDataConformance.bytes("410042"), obj.label
   assert_equal bytes, obj.to_binary_s
 end
 
@@ -595,16 +594,16 @@ assert("explicit type registration permits reusable DSL names") do
   assert_equal bytes, klass.new(position: { x: -1, y: 2 }).to_binary_s
 end
 
-assert("BAWK's frame header and byte payload share a single codec") do
+assert("a packet header and byte payload share a single codec") do
   klass = Class.new(BinData::Record) do
     endian :little
-    uint32 :opcode
-    uint32 :data_len, value: -> { data.bytesize }
-    string :data, read_length: :data_len
+    uint16 :kind
+    uint32 :payload_len, value: -> { payload.bytesize }
+    string :payload, read_length: :payload_len
   end
-  bytes = BinDataConformance.bytes("00000000040000004241574b")
-  obj = klass.new(opcode: 0, data: "BAWK")
+  bytes = BinDataConformance.bytes("01000400000044415441")
+  obj = klass.new(kind: 1, payload: "DATA")
   assert_equal bytes, obj.to_binary_s
-  assert_equal 12, obj.num_bytes
-  assert_equal({ opcode: 0, data_len: 4, data: "BAWK" }, klass.read_exact(bytes).snapshot)
+  assert_equal 10, obj.num_bytes
+  assert_equal({ kind: 1, payload_len: 4, payload: "DATA" }, klass.read_exact(bytes).snapshot)
 end

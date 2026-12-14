@@ -4,7 +4,7 @@ Validated on December 14, 2026, before the initial implementation commit.
 
 ## Runtime matrix
 
-| Runtime | Library test groups | Entire linked mrbtest suite | BAWK example |
+| Runtime | Library test groups | Entire linked mrbtest suite | Example (initial run) |
 | --- | ---: | --- | --- |
 | CRuby 3.3.6, pure Ruby codec | 67 cases / 211 checks | Not applicable | Passed |
 | mruby 3.4.0 | 78 passed | 905 passed, 2 skipped, 0 failed/crashed | Passed |
@@ -32,16 +32,16 @@ host. It is not a physical 32-bit CPU or cross-ABI test.
   -pedantic`, and with AddressSanitizer plus UndefinedBehaviorSanitizer.
   LeakSanitizer was disabled in the local sandbox; the standalone codec has no
   heap allocation. CI runs the normal sanitizer configuration.
-* The BAWK example produces a 34-byte frame, opcode 2, and a decoded 640 by 480
-  window request titled `Hello, BAWK!` on CRuby and all three mruby configurations.
+* The initial standalone example passed on CRuby and all three mruby configurations.
+  Subsequent example and fixture revisions are validated by the current CI workflow.
 
 ## Cases covered
 
 Integer extrema and byte orders; full unsigned 64-bit values; rejection outside
 integer ranges; embedded NULs and UTF-8 byte counts; fixed and dynamic lengths;
 nested records and arrays; computed lengths and assertions; independent schema
-inheritance; malformed schema rejection; every truncated prefix of a BAWK
-window payload; partial blocking I/O; no-progress writes; aggregate resource
+inheritance; malformed schema rejection; every truncated prefix of a
+length-delimited record; partial blocking I/O; no-progress writes; aggregate resource
 budgets; failed-read transactionality; cyclic defaults; allocation checks before
 lazy array construction; detached snapshots and independent mutable defaults;
 native argument validation; unaligned input positions; cursor atomicity and
@@ -60,5 +60,5 @@ When changing an mruby build's gem composition or integer configuration, use a
 clean build directory to avoid reusing stale generated presymbol tables.
 
 This validates the serializer and the example schemas. It does not claim a
-completed BAWK server integration, a working C record generator, whole-BinData
+completed application integration, a working C record generator, whole-BinData
 compatibility, production fuzzing coverage, or measured performance improvements.
