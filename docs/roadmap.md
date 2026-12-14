@@ -16,7 +16,29 @@ The initial implementation deliberately exposes a manageable subset. A feature
 is added when a concrete format needs it and its encoding/decoding semantics
 can be tested independently of the implementation.
 
+## First P0 feature batch
+
+Implemented on the reusable descriptor and cursor foundations:
+
+* Byte-aligned integer widths through 65,536 bits, with native codecs for 8–64
+  bits and a shared Ruby path for larger widths; explicit overflow policies.
+* Standalone integer, binary string, and NUL-terminated string values.
+* Parameterized recursive fixed-count arrays, including arrays of strings.
+* Bounded buffers, rest bytes, remaining counts, seek-aware readers, and nested
+  reader/writer regions with shared budgets.
+* An expanded pinned upstream differential suite and an issue-mapped
+  [compatibility inventory](upstream-inventory.md).
+
+These complete the integer feature scope in #3 and advance #2, #5, #6, #10,
+and #17. The latter issues remain open for their remaining acceptance criteria.
+
 ## Next: upstream feature parity
+
+Finish the shared parameter/parent/index resolver and custom primitive hooks,
+then build bitfields, inline structs, sentinel/EOF arrays, choices, and layout
+operations on those foundations. Continue advanced file-format I/O through
+sections, delayed offsets, pattern skips, and optional transforms. These remain
+P0 work; they do not depend on finishing lower-priority performance features.
 
 See the [feature-parity tracker](https://github.com/ChickenParts/mruby-bindata/issues/1)
 for prioritized type-system, compound-layout, and advanced I/O work. Keep
@@ -41,8 +63,7 @@ arbitrary Ruby cannot be translated into portable C by assuming a field name.
 * IEEE 32/64-bit floating point with build capability checks and exact special
   value fixtures.
 * Tagged choices and conditional fields, with unknown-tag behavior specified.
-* Padding/alignment, custom primitive adapters, and arrays of variable-size
-  elements.
+* Padding/alignment, custom primitive adapters, and sentinel/EOF arrays.
 * Optional nonallocating size calculation and compiled schema descriptors after
   profiling demonstrates which operations matter.
 

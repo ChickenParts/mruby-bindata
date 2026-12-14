@@ -17,7 +17,11 @@ if BinData.const_defined?(:Native)
     vectors = [
       [1, [255, 0, 0, 0], "\xff".b],
       [2, [65535, 0, 0, 0], "\xff\xff".b],
+      [3, [65535, 255, 0, 0], "\xff".b * 3],
       [4, [65535, 65535, 0, 0], "\xff\xff\xff\xff".b],
+      [5, [65535, 65535, 255, 0], "\xff".b * 5],
+      [6, [65535, 65535, 65535, 0], "\xff".b * 6],
+      [7, [65535, 65535, 65535, 255], "\xff".b * 7],
       [8, [65535, 65535, 65535, 65535], "\xff".b * 8]
     ]
     vectors.each do |width, parts, bytes|
@@ -26,6 +30,22 @@ if BinData.const_defined?(:Native)
         assert_equal parts, BinData::Native.decode_integer_parts(bytes, width, order)
         assert_equal "\x00".b * width, BinData::Native.encode_integer_parts([0, 0, 0, 0], width, order)
         assert_equal [0, 0, 0, 0], BinData::Native.decode_integer_parts("\x00".b * width, width, order)
+      end
+    end
+  end
+
+  assert('native integer parts preserve odd-width high bytes in both orders') do
+    vectors = [
+      [3, [0xcdef, 0xab, 0, 0], "\xab\xcd\xef".b],
+      [5, [0xcdef, 0x89ab, 0x67, 0], "\x67\x89\xab\xcd\xef".b],
+      [6, [0xcdef, 0x89ab, 0x4567, 0], "\x45\x67\x89\xab\xcd\xef".b],
+      [7, [0xcdef, 0x89ab, 0x4567, 0x23], "\x23\x45\x67\x89\xab\xcd\xef".b]
+    ]
+    vectors.each do |width, parts, big|
+      [:little, :big].each do |order|
+        bytes = order == :little ? big.reverse : big
+        assert_equal bytes, BinData::Native.encode_integer_parts(parts, width, order)
+        assert_equal parts, BinData::Native.decode_integer_parts(bytes, width, order)
       end
     end
   end
@@ -82,12 +102,16 @@ if BinData.const_defined?(:Native)
   assert('native integer encoding refuses to truncate values to the chosen width') do
     assert_raise(RangeError) { BinData::Native.encode_integer_parts([256, 0, 0, 0], 1, :little) }
     assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 1, 0, 0], 2, :little) }
+    assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 256, 0, 0], 3, :big) }
     assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 0, 1, 0], 4, :big) }
+    assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 0, 256, 0], 5, :little) }
+    assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 0, 0, 1], 6, :big) }
+    assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 0, 0, 256], 7, :little) }
     assert_raise(RangeError) { BinData::Native.encode_integer_parts([0, 0, 0, 1], 1, :big) }
   end
 
   assert('native codecs reject unsupported widths and coercible width values') do
-    [-1, 0, 3, 5, 7, 9].each do |width|
+    [-1, 0, 9, 1 << 30].each do |width|
       assert_raise(ArgumentError) { BinData::Native.encode_integer_parts([0, 0, 0, 0], width, :little) }
       assert_raise(ArgumentError) { BinData::Native.decode_integer_parts("\x00".b, width, :little) }
     end
@@ -113,7 +137,7 @@ if BinData.const_defined?(:Native)
   end
 
   assert('native decoding rejects both short inputs and trailing bytes') do
-    [1, 2, 4, 8].each do |width|
+    [1, 2, 3, 4, 5, 6, 7, 8].each do |width|
       width.times do |length|
         assert_raise(ArgumentError) { BinData::Native.decode_integer_parts("\x00".b * length, width, :little) }
       end

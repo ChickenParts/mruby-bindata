@@ -50,9 +50,6 @@ def assert_raise(*classes)
         "expected #{classes.map(&:to_s).join(' or ')}, but nothing was raised"
 end
 
-load File.expand_path("../test/conformance.rb", __dir__)
-load File.expand_path("../test/edge_cases.rb", __dir__)
-native_tests = File.expand_path("../test/native_binding.rb", __dir__)
-load native_tests if File.file?(native_tests)
+Dir[File.expand_path("../test/*.rb", __dir__)].sort.each { |path| load path }
 puts "#{$bindata_cases} cases, #{$bindata_checks} checks, #{$bindata_failures.length} failures"
 exit($bindata_failures.empty? ? 0 : 1)

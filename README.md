@@ -21,8 +21,8 @@ end
 
 The gem supplies `BinData` when the VM starts; runtime `require` is unnecessary.
 It declares its dependencies on mruby's bigint, metaprogramming, class, string,
-and enumerable extensions. Bigint is intentional: all values of `uint64` and
-`int64` must remain exact, including on an `MRB_INT32` build. No floating-point
+and enumerable extensions. Bigint is intentional: wide signed and unsigned
+integers must remain exact, including on an `MRB_INT32` build. No floating-point
 conversion is used to carry integers.
 
 The Ruby implementation also runs on CRuby for development and compatibility
@@ -90,16 +90,84 @@ end
 record definitions. Registration is explicit to avoid collisions between
 unrelated namespaces.
 
-## Supported in 0.1
+## Wider integers and standalone values
+
+```ruby
+class Header < BinData::Record
+  endian :little
+  overflow :raise
+  uint24 :length
+  int48 :counter, overflow: :wrap
+  integer :identifier, bits: 256, signed: false
+end
+
+number = BinData::Uint24le.new(0x1000001, overflow: :wrap)
+number.snapshot       # => 1
+number.to_binary_s    # => "\x01\x00\x00"
+number.assign(-1)
+number.snapshot       # => 16777215
+
+large = BinData::Uint.new(1 << 200, bits: 256, endian: :big)
+large.num_bytes       # => 32
+```
+
+Named integer types cover every byte width from 8 through 128 bits. The generic
+`integer` field and standalone `Uint` / `Int` support byte-aligned widths through
+65,536 bits. Overflow is explicit: `:raise` is the default; `:wrap` uses modulo
+arithmetic; `:saturate` clamps to the representable range. Assignment, lazy
+defaults, computed values, and snapshots use the same normalization rules.
+
+Standalone `String` and `Stringz` values are also available. Record getters
+continue to return ordinary Ruby values. See [types and values](docs/types.md)
+for the complete constructor, descriptor, and overflow contracts.
+
+## Recursive arrays and bounded regions
+
+```ruby
+class Samples < BinData::Record
+  array :rows,
+    type: [:array, {type: :uint16le, initial_length: 3}],
+    initial_length: 2
+end
+
+class Payload < BinData::Record
+  uint16le :tag
+  count_bytes_remaining :remaining_count
+  rest :data
+end
+
+class Block < BinData::Record
+  uint24le :payload_size
+  buffer :payload, type: Payload, length: :payload_size
+  uint8 :trailer
+end
+```
+
+Parameterized array elements can be integers, strings, records, buffers, or
+other arrays. `buffer` gives its child an explicit byte boundary: `rest` reads
+only that region and cannot consume the following field. Buffers require exact
+consumption by default; `exact: false` consumes bounded padding on read and
+writes zero padding. Oversized output and physically missing padding are errors.
+
+The [cursor API](docs/io.md) supports known-size input, seekable files,
+forward-only streams with explicit bounds, nested regions, and shared byte/seek
+budgets. `rest` on an unknown-size stream fails before reading; provide a bounded
+`BinData::Reader` when the format supplies the length.
+
+## Current supported features
 
 | Feature | API |
 | --- | --- |
-| Integers | `uint8/16/32/64`, `int8/16/32/64`; `le`/`be` suffixes for multi-byte types |
+| Integers | Named byte widths 8–128, generic byte widths through 65,536 bits; signed/unsigned and LE/BE |
+| Overflow | Record defaults and per-field/standalone `:raise`, `:wrap`, `:saturate` |
+| Standalone values | `Uint24le.new`, `Uint.new(bits: ...)`, `Int`, `String`, `Stringz` |
+| Descriptors | Reusable `BinData.type(type, parameters)` and `field descriptor, :name` |
 | Byte order | `endian :little` / `:big`, or an explicit integer type |
 | Binary strings | `string :name, length: n` or `read_length: n/:field/proc` |
 | NUL-terminated text | `stringz :name`, optionally `max_length:` including the NUL |
 | Nested records | `record :name, type: RecordClass`, or explicit type registration |
-| Arrays | `array :name, type: :uint16/RecordClass, initial_length: n/:field/proc` |
+| Arrays | Fixed-count recursive types using `type: [type, parameters]` |
+| Bounded I/O | `buffer`, `rest`, `count_bytes_remaining`, `Reader`/`Writer` regions and bounded seeks |
 | Defaults and computed values | `initial_value:`, `value:` (constant or Proc) |
 | Validation | `assert: expected_value` or `assert: ->(value) { ... }` |
 | Reading | `Record.read(bytes_or_stream)`, `Record.read_exact(bytes)`, instance equivalents |
@@ -107,7 +175,7 @@ unrelated namespaces.
 | Access | Named getters/setters, `[]`/`[]=`, `assign(hash)`, `snapshot` |
 
 Scalar getters return ordinary Ruby values, arrays return Ruby arrays, and
-nested records return record instances. There is no per-integer wrapper object.
+nested records return record instances. Standalone typed wrappers are opt-in.
 Schemas lock when first instantiated; subclasses inherit a separate field list.
 
 ## Bounds and errors
@@ -117,12 +185,14 @@ packet = Packet.read_exact(bytes,
   max_bytes: 1024 * 1024,
   max_array_length: 4096,
   max_total_elements: 16_384,
-  max_depth: 16
+  max_depth: 16,
+  max_seeks: 1024
 )
 ```
 
 Defaults are 16 MiB of consumed/emitted bytes, 65,536 elements per array,
-100,000 array elements in total, and 64 nested records. One budget follows the
+100,000 array elements in total, 64 levels of compound traversal, and 65,536
+seeks. Nested cursor regions also have a 64-level default bound. One budget follows the
 whole operation. Incoming lengths and counts are checked before input reads or
 input-driven array allocation. Override limits per read/encode operation, using
 a trusted schema.
@@ -130,7 +200,7 @@ a trusted schema.
 Malformed data raises `BinData::DecodeError` (including `TruncatedError` for
 insufficient bytes), invalid output raises `BinData::EncodeError`, and exceeded
 budgets raise `BinData::LimitError`. Invalid schemas raise `SchemaError`.
-Integer overflow raises `RangeError`; unsuitable Ruby value types raise
+Integer overflow under `:raise` raises `RangeError`; unsuitable Ruby value types raise
 `TypeError`. Failed reads preserve the destination record's previous values.
 They do not rewind an input stream.
 
@@ -186,8 +256,9 @@ on a physical 32-bit CPU.
 
 ## Structure and next steps
 
-* `mrblib/bindata.rb`: schema, validation, records, budgets, stream adapters,
-  and the pure Ruby primitive reference implementation.
+* `mrblib/bindata.rb`: schemas and records.
+* `mrblib/bindata_types.rb`, `bindata_values.rb`: shared descriptors and standalone values.
+* `mrblib/bindata_codec.rb`, `bindata_io.rb`: integer codecs, budgets, and bounded cursors.
 * `src/codec.c`, `include/mruby-bindata/codec.h`: standalone C99 codecs with
   bounded cursors, explicit byte order, and sticky errors.
 * `src/mruby_bindata.c`: mruby binding using 16-bit limbs, independent of

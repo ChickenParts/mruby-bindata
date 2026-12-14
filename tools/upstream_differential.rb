@@ -11,6 +11,7 @@ require "open3"
 
 ROOT = File.expand_path("..", __dir__)
 FIXTURE_PATH = File.join(ROOT, "test", "fixtures", "wire.json")
+UPSTREAM_VERSION = "3.0.1"
 
 def from_hex(hex)
   hex.scan(/../).map { |pair| pair.to_i(16).chr }.join.b
@@ -31,12 +32,43 @@ def normalize(value)
 end
 
 def build_case(test_case, implementation)
+  if test_case.fetch("kind") == "standalone_integer"
+    options = {}
+    options[:overflow] = test_case.fetch("overflow").to_sym if implementation == "ours" && test_case.key?("overflow")
+    if test_case["generic"] && implementation == "ours"
+      klass = test_case["signed"] ? BinData::Int : BinData::Uint
+      options[:bits] = test_case.fetch("bits")
+      options[:endian] = test_case.fetch("endian").to_sym
+    else
+      prefix = test_case["signed"] ? "Int" : "Uint"
+      suffix = test_case.fetch("endian") == "little" ? "le" : "be"
+      klass = BinData.const_get("#{prefix}#{test_case.fetch('bits')}#{suffix}")
+    end
+    if test_case.key?("initial_value")
+      options[:initial_value] = test_case.fetch("initial_value")
+      object = klass.new(options)
+    else
+      object = klass.new(test_case.fetch("value"), options)
+    end
+    object.assign(test_case.fetch("assign")) if test_case.key?("assign")
+    return [object, ->(bytes) { klass.new(options).read(bytes) }]
+  end
+
   klass = Class.new(BinData::Record)
   values = {}
   case test_case.fetch("kind")
-  when "integer"
+  when "integer", "generic_integer"
     klass.endian(test_case.fetch("endian").to_sym)
-    klass.send(test_case.fetch("type").to_sym, :number)
+    options = {}
+    options[:overflow] = test_case.fetch("overflow").to_sym if implementation == "ours" && test_case.key?("overflow")
+    if test_case.fetch("kind") == "generic_integer" && implementation == "ours"
+      options[:bits] = test_case.fetch("bits")
+      options[:signed] = test_case.fetch("signed")
+      klass.integer(:number, options)
+    else
+      type = test_case["type"] || "#{test_case['signed'] ? 'int' : 'uint'}#{test_case.fetch('bits')}"
+      klass.send(type.to_sym, :number, options)
+    end
     values[:number] = test_case.fetch("value")
   when "string"
     data = from_hex(test_case.fetch("value_hex"))
@@ -80,7 +112,7 @@ def build_case(test_case, implementation)
   else
     raise "unknown fixture kind"
   end
-  [klass, values]
+  [klass.new(values), ->(bytes) { klass.read(bytes) }]
 end
 
 if ARGV[0] == "--worker"
@@ -90,9 +122,12 @@ if ARGV[0] == "--worker"
       $LOAD_PATH.unshift(File.expand_path(ENV.fetch("BINDATA_UPSTREAM_LIB")))
     else
       require "rubygems"
-      gem "bindata"
+      gem "bindata", "= #{UPSTREAM_VERSION}"
     end
     require "bindata"
+    unless BinData::VERSION == UPSTREAM_VERSION
+      abort "Expected upstream BinData #{UPSTREAM_VERSION}, loaded #{BinData::VERSION}."
+    end
   else
     require File.join(ROOT, "lib", "bindata")
   end
@@ -104,13 +139,15 @@ if ARGV[0] == "--worker"
   end
 
   results = JSON.parse(File.read(FIXTURE_PATH)).map do |test_case|
-    klass, values = build_case(test_case, implementation)
-    bytes = klass.new(values).to_binary_s
-    decoded = klass.read(from_hex(test_case.fetch("hex")))
+    object, decoder = build_case(test_case, implementation)
+    assigned = normalize(object)
+    bytes = object.to_binary_s
+    decoded = decoder.call(from_hex(test_case.fetch("hex")))
     {
       "name" => test_case.fetch("name"),
       "hex" => bytes.unpack1("H*"),
-      "num_bytes" => klass.new(values).num_bytes,
+      "num_bytes" => object.num_bytes,
+      "assigned" => assigned,
       "decoded" => normalize(decoded)
     }
   end
@@ -127,7 +164,7 @@ def run_worker(implementation)
   unless status.success?
     warn err
     if implementation == "upstream"
-      warn "Install the upstream bindata gem, or set BINDATA_UPSTREAM_LIB to its lib directory."
+      warn "Install bindata #{UPSTREAM_VERSION}, or set BINDATA_UPSTREAM_LIB to the pinned source lib directory."
     end
     abort "#{implementation} worker failed (#{status.exitstatus})"
   end
@@ -142,7 +179,10 @@ failures = []
 ours.fetch("cases").each do |entry|
   name = entry.fetch("name")
   oracle = upstream_by_name.fetch(name)
-  failures << "#{name}: local result differs from upstream" unless entry == oracle
+  unless entry == oracle
+    fields = (entry.keys | oracle.keys).select { |key| entry[key] != oracle[key] }
+    failures << "#{name}: local result differs from upstream (#{fields.join(', ')})"
+  end
   failures << "#{name}: local bytes differ from independent fixture" unless entry.fetch("hex") == expected.fetch(name)
   failures << "#{name}: upstream bytes differ from independent fixture" unless oracle.fetch("hex") == expected.fetch(name)
 end

@@ -5,7 +5,7 @@
 static int
 valid_width(size_t width)
 {
-  return width == 1 || width == 2 || width == 4 || width == 8;
+  return width >= 1 && width <= 8;
 }
 
 static int

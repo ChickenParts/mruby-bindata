@@ -46,7 +46,7 @@ size_t bd_writer_remaining(const bd_writer *writer);
 /*
  * Every operation is atomic: failure preserves the position and output bytes
  * (or output integer). The first error is sticky until the cursor is reinitialized.
- * Integer width must be 1, 2, 4 or 8. Values that do not fit are rejected.
+ * Integer width must be in 1..8 bytes. Values that do not fit are rejected.
  * Signed values use the same wire representation; convert two's-complement bits
  * to/from uint64_t in the caller without casting the input buffer to a structure.
  */
