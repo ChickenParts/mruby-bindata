@@ -1,17 +1,18 @@
 # Feature implementation validation
 
-Validated on December 14, 2026 for the first P0 type and I/O feature batch.
+Validated on December 14, 2026 for the P0 bitfield, parameter, compound and
+custom primitive feature batch, including the earlier type and I/O foundations.
 
 ## Runtime matrix
 
 | Runtime | Shared library tests | Entire linked mrbtest suite | Packet example |
 | --- | ---: | --- | --- |
-| CRuby 3.3.6, pure Ruby codec | 171 cases / 1,748 checks | Not applicable | Passed |
-| mruby 3.4.0 | 183 groups / 1,958 checks | 1,010 passed, 2 skipped, 0 failed/crashed | Passed |
-| mruby 4.1.1 | 183 groups / 1,958 checks | 1,240 passed, 14 skipped, 0 failed/crashed | Passed |
-| mruby 4.1.1, `MRB_INT32` + `MRB_UTF8_STRING` | 183 groups / 1,958 checks | 1,296 passed, 8 skipped, 0 failed/crashed | Passed |
+| CRuby 3.3.6, pure Ruby codec | 256 cases / 2,417 checks | Not applicable | Passed |
+| mruby 3.4.0 | 268 groups / 2,627 checks | 1,095 passed, 2 skipped, 0 failed/crashed | Passed |
+| mruby 4.1.1 | 268 groups / 2,627 checks | 1,325 passed, 14 skipped, 0 failed/crashed | Passed |
+| mruby 4.1.1, `MRB_INT32` + `MRB_UTF8_STRING` | 268 groups / 2,627 checks | 1,381 passed, 8 skipped, 0 failed/crashed | Passed |
 
-The mruby library groups comprise the same 171 behavioral cases plus 12 groups
+The mruby library groups comprise the same 256 behavioral cases plus 12 groups
 exercising the native binding. The check totals were recorded with the shared
 assertion harness in the real VMs. Final compiled `mrbtest` builds also passed
 on all three configurations. Skips belong to upstream tests for optional VM
@@ -24,10 +25,15 @@ physical 32-bit CPU or cross-ABI test.
 
 ## Independent evidence
 
-* All **89 independent differential cases** match upstream BinData 3.0.1 for
-  applicable assigned values, bytes, decoded snapshots, and sizes. The original
-  26 fixtures remain, with 63 additional wide-integer, saturation, and standalone
+* All **296 differential cases** pass against upstream BinData 3.0.1, checking
+  assigned values, bytes, decoded snapshots, and sizes. The earlier 89 fixtures
+  remain, with 188 bitfield cases and 19 compound/custom-primitive/parameter
   cases. Local and upstream implementations run in separate CRuby processes.
+  One documented difference is checked explicitly: the mixed bit-order fixture
+  emits `a0 15 aa a3` in both libraries, but upstream reports size 3 while this
+  implementation reports the actual size 4. Other compared results agree.
+  Bit fixture bytes use an independent bit-string oracle; compound bytes are
+  independently specified.
 * The oracle checkout is
   [`055151897d52e94f8b703d91df3cacd0bdeba7a1`](https://github.com/dmendel/bindata/commit/055151897d52e94f8b703d91df3cacd0bdeba7a1),
   pinned in CI. The runner verifies version 3.0.1.
@@ -61,6 +67,20 @@ The original conformance and regression tests remain. Added cases cover:
   seeks/rereads/overwrites, and direct region nesting limits.
 * Every portable native byte width from one through eight, malformed native
   arguments, unaligned data, sticky errors, and cursor atomicity.
+* Fixed/dynamic signed and unsigned bitfields, both bit orders, cross-byte and
+  wide fixtures, native signed minima, shared packing, partial final bytes,
+  bit/byte/order transitions, and byte/region limits before cursor access.
+* Inline and standalone structs, compound blocks in arrays/buffers/choices,
+  mixed endian fields, hidden and anonymous fields, and independent schemas.
+* Choice caches, per-tag default alternatives, copy-on-change conversions,
+  malformed selections, compound/custom branches, conditional inclusion,
+  zero-wire virtual values, and detached mutable snapshots.
+* Primitive get/set and BasePrimitive stream hooks, fixed point, Pascal strings,
+  varints, private wire state, transactional failures, bounded custom I/O,
+  default/explicit expression scope, and custom assertions.
+* Inherited mandatory/optional/default parameters, scalar parameter wrappers,
+  parent rebinding after reads/copies, nested array indices, deferred assertions,
+  missing/forward/cyclic references, and field/parameter name collisions.
 
 ## Runtime-specific integer regressions
 
@@ -81,8 +101,9 @@ Use the commands in [README](../README.md) and [the CI workflow](../.github/work
 Changing an mruby build's gem composition or integer configuration requires a
 clean build directory to avoid stale generated presymbol tables.
 
-This evidence covers the implemented byte types and bounded I/O. It does not
-claim complete upstream parity, custom primitive hooks, bitfields, all compound
-DSL forms, direct seekable output streams, transformations, a C record generator,
-production fuzzing coverage, or measured performance improvements. Remaining
+This evidence covers the implemented byte/bit types, compound declarations,
+parameter resolver, custom primitive hooks and bounded I/O. It does not claim
+complete upstream parity, every compound DSL form, direct seekable output
+streams, transformations, a C record generator, production fuzzing coverage,
+or measured performance improvements. Remaining
 surfaces are mapped in the [upstream inventory](upstream-inventory.md).

@@ -12,6 +12,11 @@ require "open3"
 ROOT = File.expand_path("..", __dir__)
 FIXTURE_PATH = File.join(ROOT, "test", "fixtures", "wire.json")
 UPSTREAM_VERSION = "3.0.1"
+# Upstream rounds this mixed-order layout to three bytes even though it emits
+# four. Keep checking both observed results; local size follows actual bytes.
+EXPECTED_DIFFERENCES = {
+  'bits-order-switch' => {'num_bytes' => {'ours' => 4, 'upstream' => 3}}
+}.freeze
 
 def from_hex(hex)
   hex.scan(/../).map { |pair| pair.to_i(16).chr }.join.b
@@ -151,6 +156,8 @@ if ARGV[0] == "--worker"
       "decoded" => normalize(decoded)
     }
   end
+  require_relative 'upstream_features'
+  results.concat(FeatureDifferential.run)
   puts JSON.generate({
     "implementation" => implementation,
     "version" => BinData.const_defined?(:VERSION) ? BinData::VERSION : "unknown",
@@ -179,15 +186,23 @@ failures = []
 ours.fetch("cases").each do |entry|
   name = entry.fetch("name")
   oracle = upstream_by_name.fetch(name)
-  unless entry == oracle
-    fields = (entry.keys | oracle.keys).select { |key| entry[key] != oracle[key] }
+  fields = (entry.keys | oracle.keys).select { |key| entry[key] != oracle[key] }
+  (EXPECTED_DIFFERENCES[name] || {}).each do |field, values|
+    if entry[field] == values['ours'] && oracle[field] == values['upstream']
+      fields.delete(field)
+    else
+      failures << "#{name}: documented #{field} difference changed"
+    end
+  end
+  unless fields.empty?
     failures << "#{name}: local result differs from upstream (#{fields.join(', ')})"
   end
-  failures << "#{name}: local bytes differ from independent fixture" unless entry.fetch("hex") == expected.fetch(name)
-  failures << "#{name}: upstream bytes differ from independent fixture" unless oracle.fetch("hex") == expected.fetch(name)
+  golden = entry['expected_hex'] || expected.fetch(name)
+  failures << "#{name}: local bytes differ from independent fixture" unless entry.fetch("hex") == golden
+  failures << "#{name}: upstream bytes differ from independent fixture" unless oracle.fetch("hex") == golden
 end
 if failures.empty?
-  puts "#{ours.fetch('cases').length} differential cases passed against upstream BinData #{upstream.fetch('version')}."
+  puts "#{ours.fetch('cases').length} differential cases passed against upstream BinData #{upstream.fetch('version')} (#{EXPECTED_DIFFERENCES.length} documented size difference)."
 else
   abort failures.join("\n")
 end
