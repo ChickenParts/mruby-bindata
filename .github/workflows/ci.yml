@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    name: CRuby, independent fixtures, and C sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - run: gem install rake --no-document
+      - uses: actions/checkout@v4
+        with:
+          repository: dmendel/bindata
+          ref: 055151897d52e94f8b703d91df3cacd0bdeba7a1
+          path: build/upstream-bindata
+      - run: rake test
+      - run: BINDATA_UPSTREAM_LIB="$GITHUB_WORKSPACE/build/upstream-bindata/lib" rake differential
+      - run: rake sanitize
+      - run: ruby -Ilib examples/bawk.rb
+
+  mruby:
+    name: mruby ${{ matrix.version }} / ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '3.4.0'
+            mode: default
+            int32: '0'
+            utf8: '0'
+          - version: '4.1.1'
+            mode: default
+            int32: '0'
+            utf8: '0'
+          - version: '4.1.1'
+            mode: int32-utf8
+            int32: '1'
+            utf8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - uses: actions/checkout@v4
+        with:
+          repository: mruby/mruby
+          ref: ${{ matrix.version }}
+          submodules: recursive
+          path: build/mruby
+      - name: Install parser generators for mruby 3.4
+        if: matrix.version == '3.4.0'
+        run: sudo apt-get update && sudo apt-get install -y bison gperf
+      - name: Build and test the mrbgem
+        working-directory: build/mruby
+        env:
+          BINDATA_INT32: ${{ matrix.int32 }}
+          BINDATA_UTF8: ${{ matrix.utf8 }}
+        run: MRUBY_CONFIG="$GITHUB_WORKSPACE/build_config/ci.rb" ruby minirake all test
+      - name: Run BAWK framing example in mruby
+        run: build/mruby/bin/mruby examples/bawk.rb

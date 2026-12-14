@@ -1,0 +1,7 @@
+/build/
+/.bundle/
+/vendor/
+/build_config/*.lock
+*.o
+*.a
+*.gem
