@@ -14,7 +14,10 @@ module BinData
     def num_bytes_remaining; @reader.remaining; end
     def remaining; @reader.remaining; end
     def offset; @reader.offset; end
+    def absolute_offset; @reader.absolute_offset; end
+    def bit_position; @reader.bit_position; end
     def eof?; @reader.eof?; end
+    def at_end?; @reader.at_end?; end
     def bounded?; @reader.bounded?; end
     def seekable?; @reader.seekable?; end
     def readbits(width, order = :big); @reader.read_bits(width, order); end
@@ -30,6 +33,8 @@ module BinData
     def seek(position, whence = :start); @writer.seek(position, whence); end
     def remaining; @writer.remaining; end
     def offset; @writer.offset; end
+    def absolute_offset; @writer.absolute_offset; end
+    def bit_position; @writer.bit_position; end
     def writebits(value, width, order = :big); @writer.write_bits(value, width, order); end
     def flushbits; @writer.align_byte; end
     def flush; flushbits; end
@@ -52,12 +57,24 @@ module BinData
     # Declared custom parameters are expressions, not built-in wire lengths.
     # Their interpretation and validation belongs to the custom codec.
     def validate_references(seen, names)
-      expression = @parameters[:onlyif]
-      if expression.is_a?(Symbol) && names.include?(expression) && !seen[expression]
-        raise SchemaError, 'onlyif must refer to an earlier field'
+      [:onlyif, :byte_align, :pad_byte].each do |key|
+        expression = @parameters[key]
+        if expression.is_a?(Symbol) && names.include?(expression) && !seen[expression]
+          raise SchemaError, "#{key} must refer to an earlier field"
+        end
       end
     end
-    def validate_owner_references(owner); end
+    def validate_owner_references(owner)
+      evaluator = owner.is_a?(@type) && owner.parent ? owner.parent : owner
+      [:byte_align, :pad_byte].each do |key|
+        expression = @parameters[key]
+        if expression.is_a?(Symbol) && !evaluator.__can_resolve_parameter_name?(expression)
+          raise SchemaError, "unknown #{key} parameter or field #{expression}"
+        end
+      end
+    end
+
+    def layout_parameter(owner, key); primitive_object(owner).eval_parameter(key); end
 
     def default(owner, context = nil)
       with_primitive(owner, context) do |object|
@@ -141,7 +158,8 @@ module BinData
   end
 
   class BasePrimitive < Scalar
-    optional_parameter :initial_value, :value, :assert, :onlyif, :hide
+    optional_parameter :initial_value, :value, :assert, :onlyif, :hide,
+      :byte_align, :pad_byte, :verify_padding
 
     class << self
       def descriptor(parameters = {}, defaults = {})
@@ -152,10 +170,13 @@ module BinData
     def to_binary_s(limits = {})
       context = Context.new(limits)
       writer = Writer.new(context)
-      __with_primitive_context(context) do
-        result = value
-        @descriptor.check_value(self, result, EncodeError)
-        __primitive_write(result, writer, context)
+      with_scalar_layout(writer) do
+        __with_primitive_context(context) do
+          result = value
+          @descriptor.check_value(self, result, EncodeError)
+          Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
+          __primitive_write(result, writer, context)
+        end
       end
       writer.bytes
     end
@@ -255,13 +276,16 @@ module BinData
       # Neither get/set storage nor the old scalar value is changed until the
       # entire read (including exactness and assertions) has succeeded.
       candidate = self.class.new(@descriptor.parameters).__bind(parent, index)
-      candidate.__with_primitive_context(context) do
-        decoded = candidate.__primitive_read(reader, context)
-        if exact && reader.offset != source.bytesize
-          raise DecodeError, 'trailing bytes after primitive'
+      candidate.__send__(:with_scalar_layout, reader) do
+        candidate.__with_primitive_context(context) do
+          Layout.align_field(candidate, candidate.descriptor, reader, candidate.__layout_origin_bit, false)
+          decoded = candidate.__primitive_read(reader, context)
+          if exact && reader.offset != source.bytesize
+            raise DecodeError, 'trailing bytes after primitive'
+          end
+          candidate.__primitive_accept_value(decoded)
+          candidate.descriptor.check_value(candidate, decoded, DecodeError)
         end
-        candidate.__primitive_accept_value(decoded)
-        candidate.descriptor.check_value(candidate, decoded, DecodeError)
       end
       __primitive_adopt(candidate)
       self
@@ -295,6 +319,12 @@ module BinData
                                              :max_total_elements => context.remaining_elements) : {}
       Context.new(limits)
     end
+
+    private
+
+    # The public Primitive is a scalar. Its containing field starts at the
+    # first wire access, after any implicit byte or bit-order alignment.
+    def mark_layout_origin(cursor); end
   end
 
   class Primitive < BasePrimitive
@@ -345,6 +375,8 @@ module BinData
         define_field_accessors(name) if name
         result
       end
+
+      def skip(name = nil, options = {}); field(:skip, name, options); end
 
       def method_missing(name, *args, &block)
         return super unless BinData.known_type?(name)

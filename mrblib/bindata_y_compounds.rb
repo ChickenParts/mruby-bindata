@@ -86,6 +86,8 @@ module BinData
       field(type, args[0], args[1] || {}, &block)
     end
 
+    def skip(name = nil, options = {}); field(:skip, name, options); end
+
     def to_struct
       schema = Class.new(Struct)
       schema.endian(@defaults[:endian]) if @defaults[:endian]
@@ -530,6 +532,8 @@ module BinData
         raise SchemaError, 'choice schema is already in use' if @choice_schema_locked
         choice_declarations.field(type, key, options, &block)
       end
+
+      def skip(key = nil, options = {}); field(:skip, key, options); end
 
       def endian(order = nil)
         raise SchemaError, 'choice schema is already in use' if order && @choice_schema_locked

@@ -6,8 +6,9 @@ shares a `BinData::Context` with its nested regions so that reading backwards or
 rewriting bytes cannot reset an operation's resource limits.
 
 The cursor accepts caller-owned strings or blocking read streams. It does not
-open or close files, require a socket library, or read to EOF without a known
-bound. `Writer` currently builds an in-memory result; `Record#write` handles
+open or close files or require a socket library. Explicit EOF-array schemas can
+read unknown-size streams under shared byte/element limits. `Writer` currently
+builds an in-memory result; `Record#write` handles
 partial writes to a blocking output stream.
 
 ## Reading
@@ -29,8 +30,8 @@ end
 
 A root reader starts at offset zero relative to the source's position when the
 reader is constructed. For a file initially positioned at byte 100, reader
-offset 7 refers to file byte 107. All offsets are byte offsets, including in
-mruby builds with UTF-8 string support.
+offset 7 refers to file byte 107. Byte offsets remain byte based in mruby builds
+with UTF-8 string support; `bit_position` separately reports exact bit progress.
 
 | Source | Known length | Seeking |
 | --- | --- | --- |
@@ -66,10 +67,15 @@ missing bytes are detected by exact reads.
 | `read_remaining` | Read exactly the known remaining length. Raise `CapabilityError` when size is unknown. |
 | `skip(count)` | Read and discard bytes in chunks of at most 4,096 bytes. Padding must exist and counts toward the byte budget. |
 | `offset` | Position relative to this cursor's start. |
+| `absolute_offset` | Bytes touched relative to the root cursor's origin, including within regions. |
+| `bit_position` | Exact consumed bit position relative to the root cursor's origin. |
 | `length` | Declared or discovered bound, or `nil` when unknown. |
 | `remaining` | `length - offset`, or `CapabilityError` when unknown. |
 | `bounded?` | Whether the cursor has a known length. |
-| `eof?` | Whether the cursor reached its boundary. On an unbounded stream, return true only after EOF was observed by a read; otherwise raise `CapabilityError`. |
+| `eof?` | Byte-oriented boundary check. On an unbounded stream, buffered lookahead returns false; observed EOF returns true; otherwise raise `CapabilityError`. It does not fetch input. |
+| `at_end?` | Bit-aware EOF check, with at most one byte of lookahead on an unknown-size stream. Remaining packed bits prevent EOF. |
+| `read_bits(width, order = :big)` | Consume packed bits using the shared byte budget. |
+| `align_byte` | Discard unread bits in the current byte; do not consume another byte. |
 | `seekable?` | Whether bounded seeking is available. |
 | `seek(position, whence = :start)` | Seek relative to `:start`, `:current`, or `:end`. The corresponding integers `0`, `1`, and `2` are accepted. |
 | `subreader(length)` | Create an exclusively active child region. |
@@ -87,6 +93,24 @@ formats with explicit seeks can deliberately skip bytes.
 Underlying streams must make forward progress and return no more bytes than
 requested. Returning `nil` or an empty string while an exact read still needs
 bytes is EOF. Returning a non-string or too much data is a `DecodeError`.
+
+### EOF lookahead and budgets
+
+`at_end?` can probe an unknown-size stream without advancing its logical cursor.
+A fetched byte counts against `max_bytes` immediately and is buffered until
+the next consuming read. Consuming that byte does not charge it again. Repeated
+probes reuse it, and nested regions share the same lookahead. A real seek drops
+the lookahead; a no-op seek preserves it. An empty EOF probe adds no byte charge.
+
+The probe must first reserve capacity for one byte because it cannot know
+whether input remains. An unknown-size stream at its exact byte budget therefore
+raises `LimitError` on a further probe. Supply a known enclosing length or allow
+one byte of probing headroom. A known boundary needs no physical probe.
+
+`at_end?` returns false while a partial byte contains unread bits, even if the
+byte-oriented `eof?` returns true. Packed EOF arrays can consume those bits;
+schemas that intend them as padding should explicitly align before a byte
+array tail. See [array modes](arrays.md) and [byte arrays](array-values.md).
 
 ## Nested regions
 
@@ -154,6 +178,8 @@ writer.seek(0, :end)
 | `extent` | Number of initialized bytes visible inside this cursor, independent of its current position. |
 | `seek(position, whence = :start)` | Move within initialized output. `:end` refers to the current extent. Sparse seeks are rejected. |
 | `remaining` | Remaining declared region capacity; unavailable on an unbounded root writer. |
+| `write_bits(value, width, order = :big)` | Fill packed bits, charging a touched byte once; unused final bits are zero. |
+| `align_byte` | Finish the partial byte without adding a whole byte. |
 | `finish(:exact => false)` | Fill the remaining declared region with zero bytes, charging the shared budget. |
 
 Output can extend at the current end, or overwrite existing bytes. A child can
@@ -190,8 +216,9 @@ caller must enforce that exclusivity.
 
 ## Current boundaries
 
-These APIs cover bytes and bounded buffered output. Bit cursors, delayed field
-I/O, transform adapters, direct seekable output streams, and transactional
+These APIs cover shared byte/bit cursors and bounded buffered output. Format
+padding, alignment and actual field positions are described in [layout](layout.md).
+Delayed field I/O, transform adapters, direct seekable output streams, and transactional
 rollback of underlying I/O are separate backlog work. Unknown-size streams need
 an explicit enclosing length for rest/remaining operations; there is no implicit
 unbounded read-to-EOF fallback.

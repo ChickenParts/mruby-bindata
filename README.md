@@ -117,9 +117,11 @@ Named integer types cover every byte width from 8 through 128 bits. The generic
 arithmetic; `:saturate` clamps to the representable range. Assignment, lazy
 defaults, computed values, and snapshots use the same normalization rules.
 
-Standalone `String` and `Stringz` values are also available. Record getters
-continue to return ordinary Ruby values. See [types and values](docs/types.md)
-for the complete constructor, descriptor, and overflow contracts.
+Standalone `String`, `Stringz`, `Array`, and `Uint8Array` values are also
+available. Ordinary scalar record getters continue to return Ruby values;
+compact byte-array fields expose a mutable byte collection. See
+[types and values](docs/types.md) and [array values](docs/array-values.md) for
+the constructor, descriptor, collection, and overflow contracts.
 
 ## Packed bits, structs and choices
 
@@ -209,9 +211,69 @@ consumption by default; `exact: false` consumes bounded padding on read and
 writes zero padding. Oversized output and physically missing padding are errors.
 
 The [cursor API](docs/io.md) supports known-size input, seekable files,
-forward-only streams with explicit bounds, nested regions, and shared byte/seek
-budgets. `rest` on an unknown-size stream fails before reading; provide a bounded
-`BinData::Reader` when the format supplies the length.
+forward-only streams, nested bounded regions, and shared byte/seek budgets.
+EOF arrays can probe an unknown-size stream with bounded lookahead. `rest` on
+an unknown-size stream requires a bounded `BinData::Reader`; use the format's
+declared length to supply that bound.
+
+## Array read modes and byte collections
+
+```ruby
+values = BinData::Array.read("\x01\xff\0trailer",
+  type: :uint8, read_until: -> { element == 0 })
+values.snapshot # => [1, 255, 0]
+
+payload = BinData::Uint8Array.new([0, 128, 255], read_until: :eof)
+payload.to_binary_s # => "\0\x80\xff"
+payload[1] = 7
+payload.snapshot    # => [0, 7, 255]
+```
+
+Arrays support fixed counts, predicate termination, and EOF termination.
+Predicates run after each element and expose `element`, `index`, and the
+growing `array` prefix; the terminating element is included. Serialization
+requires the predicate to match exactly the final element. EOF succeeds only
+between complete elements: a partial final record, integer, string, or bitfield
+raises `TruncatedError`. Packed EOF output must finish at a byte boundary.
+
+An array without a read mode starts and reads empty, while assigned output may
+grow. Explicit `initial_length:` remains exact on write by default;
+`strict_length: false` opts into independent output resizing. See
+[array read modes](docs/arrays.md) for the termination and budget rules.
+
+Standalone arrays provide indexed assignment, insertion, removal, iteration,
+and explicit resizing. `uint8_array` fields and `BinData::Uint8Array` keep their
+bytes in compact String storage and expose a mutable `ByteArrayValue` proxy;
+snapshots return ordinary detached Ruby Arrays. General array fields retain
+ordinary Ruby Arrays. See [array values](docs/array-values.md) for the supported
+collection operations; slice assignment and count arguments to `pop`/`shift`
+remain unfinished.
+
+## Padding, alignment and field positions
+
+```ruby
+class FileEntry < BinData::Record
+  uint8 :kind
+  skip length: 2
+  uint32le :identifier, byte_align: 4
+end
+
+entry = FileEntry.new(kind: 1, identifier: 0x12345678)
+entry.to_binary_s # => "\x01\0\0\0\x78\x56\x34\x12"
+entry.field_offset(:identifier) # => 4
+```
+
+`skip` supports byte lengths and forward absolute or relative targets; `align`
+and per-field `byte_align:` use the containing record's byte origin.
+`resume_byte_alignment` finishes the current packed byte. Padding can use an
+explicit `pad_byte:` and optional `verify_padding: true`; missing input padding
+always fails. All padding shares the operation's byte and region bounds.
+
+Records expose `abs_offset`, `rel_offset`, `field_offset`, and
+`field_bit_offset` from actual traversal. Use `measure_layout!` or serialize
+again to refresh positions after changing values in place. See
+[layout and field positions](docs/layout.md) for origins, conditional fields,
+standalone layout classes, and the distinction from delayed I/O.
 
 ## Current supported features
 
@@ -219,7 +281,7 @@ budgets. `rest` on an unknown-size stream fails before reading; provide a bounde
 | --- | --- |
 | Integers | Named byte widths 8–128, generic byte widths through 65,536 bits; signed/unsigned and LE/BE |
 | Overflow | Record defaults and per-field/standalone `:raise`, `:wrap`, `:saturate` |
-| Standalone values | `Uint24le.new`, `Uint.new(bits: ...)`, `Int`, `String`, `Stringz` |
+| Standalone values | Integer/string/bit values, `Array`, `Uint8Array`, `Struct`, `Choice`, and layout classes |
 | Bitfields | `bitN`, `sbitN`, `le` / `be`, dynamic `nbits:`, standalone `BitN` / `SbitN` |
 | Custom primitives | Record-backed `Primitive#get/#set`; `BasePrimitive` read/write/default hooks |
 | Descriptors | Reusable `BinData.type(type, parameters)` and `field descriptor, :name` |
@@ -230,7 +292,9 @@ budgets. `rest` on an unknown-size stream fails before reading; provide a bounde
 | Nested records | `record :name, type: RecordClass`, or explicit type registration |
 | Structs and choices | Inline/standalone `Struct`, `Choice`, tagged alternatives and `copy_on_change` |
 | Conditional and virtual fields | `onlyif:`, `hide`, anonymous declarations, `virtual` |
-| Arrays | Fixed-count recursive types using `type: [type, parameters]` or contained blocks |
+| Arrays | Fixed counts, `read_until: Proc/:eof`, default-empty mode, recursive elements and contained blocks |
+| Byte arrays | Compact `Uint8Array` / `uint8_array`, fixed or EOF reads, mutable byte collection |
+| Layout | `skip`, `align`, `byte_align:`, `resume_byte_alignment`, optional fill/verification, field offsets |
 | Bounded I/O | `buffer`, `rest`, `count_bytes_remaining`, `Reader`/`Writer` regions and bounded seeks |
 | Defaults and computed values | `initial_value:`, `value:` (constant or Proc) |
 | Validation | `assert: expected_value` or `assert: ->(value) { ... }` |
@@ -238,8 +302,9 @@ budgets. `rest` on an unknown-size stream fails before reading; provide a bounde
 | Writing | `to_binary_s`, `write(stream)`, `num_bytes` |
 | Access | Named getters/setters, `[]`/`[]=`, `assign(hash)`, `snapshot` |
 
-Scalar getters return ordinary Ruby values, arrays return Ruby arrays, and
-nested records return record instances. Standalone typed wrappers are opt-in.
+Scalar getters return ordinary Ruby values, general arrays return Ruby arrays,
+compact byte arrays return `ByteArrayValue`, and nested records return record
+instances. Standalone typed wrappers are opt-in.
 Array-held choices retain a small value proxy to preserve their branch state;
 record choice getters expose the selected ordinary value or nested Record.
 Schemas lock when first instantiated; subclasses inherit a separate field list.
@@ -303,7 +368,10 @@ rake differential # Independent wire fixtures vs upstream in a separate VM
 ```
 
 Alternatively set `BINDATA_UPSTREAM_LIB=/path/to/bindata/lib` for the differential
-check without installing the upstream gem. The upstream dependency is only for
+check without installing the upstream gem. The current suite compares 333
+cases, including array modes, compact byte arrays, and layout fixtures. It
+checks one documented mixed bit-order size difference while requiring all wire
+bytes to match their independent fixtures. The upstream dependency is only for
 testing.
 
 From an mruby source checkout:
@@ -328,6 +396,8 @@ on a physical 32-bit CPU.
 * `mrblib/bindata_codec.rb`, `bindata_io.rb`: integer codecs, budgets, and bounded cursors.
 * `mrblib/bindata_x_bits.rb`, `bindata_y_compounds.rb`, `bindata_z_primitives.rb`:
   packed bits, compound declarations, and custom primitive hooks.
+* `mrblib/bindata_za_array_values.rb`, `bindata_zb_layout.rb`: standalone array
+  collections, compact bytes, padding and alignment declarations.
 * `src/codec.c`, `include/mruby-bindata/codec.h`: standalone C99 codecs with
   bounded cursors, explicit byte order, and sticky errors.
 * `src/mruby_bindata.c`: mruby binding using 16-bit limbs, independent of
@@ -337,9 +407,10 @@ on a physical 32-bit CPU.
 
 The C cursor API is usable without a Ruby VM. The DSL currently executes in Ruby;
 it does not compile entire records into native descriptors. Remaining P0 work
-includes sentinel/EOF arrays, endian variant generation, layout directives,
-delayed I/O and sections/transforms. Floating point, the remaining upstream
-object API, and C record generation are also tracked in [the roadmap](docs/roadmap.md).
+includes remaining array collection methods, endian variant generation,
+standalone bounded I/O wrappers, delayed I/O and sections/transforms. Floating
+point, the remaining upstream object API, and C record generation are also
+tracked in [the roadmap](docs/roadmap.md).
 
 MIT licensed. The API is inspired by [dmendel/bindata](https://github.com/dmendel/bindata);
 this implementation is maintained independently by ChickenParts.

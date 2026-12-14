@@ -6,10 +6,14 @@ module BinData
     STANDARD_OPTIONS = [:initial_value, :value, :assert, :onlyif, :hide,
                         :bits, :nbits, :signed, :endian, :bit_order, :overflow,
                         :length, :read_length, :initial_length, :max_length,
-                        :type, :exact, :fields, :choices, :selection, :copy_on_change].freeze
+                        :type, :exact, :fields, :choices, :selection, :copy_on_change,
+                        :read_until, :strict_length, :byte_align, :pad_byte, :verify_padding,
+                        :boundary, :to_abs_offset, :to_rel_offset].freeze
     EXPRESSION_OPTIONS = [:initial_value, :value, :onlyif, :bits, :nbits,
-                          :length, :read_length, :initial_length, :max_length, :selection].freeze
-    SIZE_OPTIONS = [:bits, :nbits, :length, :read_length, :initial_length, :max_length].freeze
+                          :length, :read_length, :initial_length, :max_length, :selection,
+                          :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].freeze
+    SIZE_OPTIONS = [:bits, :nbits, :length, :read_length, :initial_length, :max_length,
+                    :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].freeze
 
     def initialize(klass, parameters, defaults)
       @scalar_class = klass
@@ -26,6 +30,11 @@ module BinData
           options[name] = lambda do
             evaluator = parent || self
             evaluator.evaluate_parameter(expression)
+          end
+        elsif name == :read_until && expression.is_a?(Proc)
+          options[name] = lambda do
+            evaluator = parent.parent || parent
+            ArrayType::TerminationScope.new(evaluator, index, element, array).evaluate_parameter(expression)
           end
         elsif name == :assert && expression.is_a?(Proc)
           options[name] = lambda do |value|
@@ -74,6 +83,7 @@ module BinData
     def computed?; @type.computed?; end
     def computed_value(owner); @type.computed_value(scope(owner)); end
     def included?(owner); @type.included?(scope(owner)); end
+    def layout_parameter(owner, key); @type.layout_parameter(scope(owner), key); end
     def check_value(owner, value, error_class); @type.check_value(scope(owner), value, error_class); end
     def read(owner, reader, context); @type.read(scope(owner), reader, context); end
     def write(owner, value, writer, context); @type.write(scope(owner), value, writer, context); end
@@ -190,15 +200,24 @@ module BinData
     def to_binary_s(limits = {})
       context = Context.new(limits)
       writer = Writer.new(context)
-      with_scalar_context(context) do
-        result = raw_value
-        @descriptor.check_value(self, result, EncodeError)
-        @descriptor.write(self, result, writer, context)
+      with_scalar_layout(writer) do
+        with_scalar_context(context) do
+          result = raw_value
+          @descriptor.check_value(self, result, EncodeError)
+          Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
+          @descriptor.write(self, result, writer, context)
+        end
       end
       writer.bytes
     end
 
     def num_bytes(limits = {}); to_binary_s(limits).bytesize; end
+
+    def measure_layout!(limits = {})
+      raise SchemaError, 'cannot measure layout during a traversal' unless @layout_origin_bit.nil?
+      to_binary_s(limits)
+      self
+    end
 
     def write(stream, limits = {})
       raise TypeError, 'write expects a blocking write(bytes) object' unless stream.respond_to?(:write)
@@ -230,6 +249,10 @@ module BinData
 
     def type_context; @active_context || (@parent && @parent.type_context) || Context.new({}); end
     def active_type_context; @active_context || (@parent && @parent.active_type_context); end
+    def __layout_origin_bit
+      return @layout_origin_bit unless @layout_origin_bit.nil?
+      @parent && @parent.respond_to?(:__layout_origin_bit) ? @parent.__layout_origin_bit : 0
+    end
     def copy_type_default(value, context = nil)
       copy_scalar_value(value, context || default_copy_context, false)
     end
@@ -246,6 +269,16 @@ module BinData
     end
 
     private
+
+    def with_scalar_layout(cursor)
+      previous = @layout_origin_bit
+      @layout_origin_bit = cursor.bit_position
+      begin
+        yield
+      ensure
+        @layout_origin_bit = previous
+      end
+    end
 
     def copy_scalar_value(value, context, snapshot)
       if snapshot && value.respond_to?(:snapshot_with_context)
@@ -294,10 +327,13 @@ module BinData
         reader = Reader.new(source, context)
       end
       decoded = nil
-      with_scalar_context(context) do
-        decoded = @descriptor.read(self, reader, context)
-        raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
-        @descriptor.check_value(self, decoded, DecodeError)
+      with_scalar_layout(reader) do
+        with_scalar_context(context) do
+          Layout.align_field(self, @descriptor, reader, __layout_origin_bit, false)
+          decoded = @descriptor.read(self, reader, context)
+          raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
+          @descriptor.check_value(self, decoded, DecodeError)
+        end
       end
       @value = decoded
       @assigned = @materialized = true

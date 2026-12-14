@@ -111,7 +111,8 @@ module BinData
       @kind = kind
       @bits, @signed, @endian, @type = nil, false, nil, nil
       raise SchemaError, 'type options must be a Hash' unless options.is_a?(::Hash)
-      common = [:initial_value, :value, :assert, :onlyif, :hide]
+      common = [:initial_value, :value, :assert, :onlyif, :hide,
+                :byte_align, :pad_byte, :verify_padding]
       options.each_key do |key|
         raise SchemaError, "unsupported #{kind} option #{key}" unless (allowed + common).include?(key)
       end
@@ -120,6 +121,24 @@ module BinData
       end
       if options.key?(:hide) && options[:hide] != true && options[:hide] != false
         raise SchemaError, 'field hide must be true or false'
+      end
+      if options.key?(:byte_align)
+        alignment = options[:byte_align]
+        unless alignment.is_a?(Symbol) || alignment.is_a?(Proc) ||
+            (alignment.is_a?(::Integer) && alignment > 0)
+          raise SchemaError, 'byte_align must be a positive Integer, Symbol, or Proc'
+        end
+      elsif ![:skip, :align].include?(kind) && (options.key?(:pad_byte) || options.key?(:verify_padding))
+        raise SchemaError, 'padding options require byte_align'
+      end
+      if options.key?(:pad_byte)
+        fill = options[:pad_byte]
+        unless fill.is_a?(Symbol) || fill.is_a?(Proc) || (fill.is_a?(::Integer) && fill >= 0 && fill <= 255)
+          raise SchemaError, 'pad_byte must be a byte Integer, Symbol, or Proc'
+        end
+      end
+      if options.key?(:verify_padding) && options[:verify_padding] != true && options[:verify_padding] != false
+        raise SchemaError, 'verify_padding must be true or false'
       end
       if [:record, :array, :buffer].include?(kind) && options.key?(:value)
         raise SchemaError, 'value is supported only on scalar fields'
@@ -133,7 +152,8 @@ module BinData
     end
 
     def validate_references(seen, names)
-      [:length, :read_length, :initial_length, :max_length, :bits, :nbits].each do |key|
+      [:length, :read_length, :initial_length, :max_length, :bits, :nbits,
+       :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].each do |key|
         next unless @options.key?(key)
         expression = @options[key]
         if expression.is_a?(Symbol)
@@ -159,7 +179,8 @@ module BinData
     end
 
     def validate_owner_references(owner)
-      [:length, :read_length, :initial_length, :max_length, :bits, :nbits].each do |key|
+      [:length, :read_length, :initial_length, :max_length, :bits, :nbits,
+       :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].each do |key|
         expression = @options[key]
         if expression.is_a?(Symbol) && !owner.__can_resolve_parameter_name?(expression)
           raise SchemaError, "unknown #{key} parameter or field #{expression}"
@@ -174,6 +195,7 @@ module BinData
 
     def expose(value, owner); value; end
     def assign(current, value, owner); normalize(value, owner); end
+    def layout_parameter(owner, key); owner.evaluate_parameter(@options[key]); end
     def included?(owner)
       !@options.key?(:onlyif) || !!owner.evaluate_parameter(@options[:onlyif])
     end
@@ -198,6 +220,7 @@ module BinData
     end
 
     def read_checked(owner, reader, context)
+      Layout.align_field(owner, self, reader, Layout.origin_bit(owner), false)
       value = read(owner, reader, context)
       owner.defer_type_validation(self, value) if @options.key?(:assert) || @options.key?(:value)
       value
@@ -205,6 +228,7 @@ module BinData
 
     def write_checked(owner, value, writer, context)
       check_value(owner, value, EncodeError)
+      Layout.align_field(owner, self, writer, Layout.origin_bit(owner), true)
       write(owner, value, writer, context)
     end
 
@@ -369,15 +393,64 @@ module BinData
   end
 
   class ArrayType < Type
+    # Predicate locals belong to one completed element. Keep them separate
+    # from element parameter scopes so nested arrays retain their own index.
+    class TerminationScope < ElementScope
+      attr_reader :element, :array
+
+      def initialize(parent, index, element, array)
+        @element, @array = element, array
+        super(parent, index)
+      end
+
+      def evaluate_parameter(expression)
+        return @element if expression == :element
+        return @array if expression == :array
+        super
+      end
+
+      def __can_resolve_parameter_name?(name)
+        name == :element || name == :array || super
+      end
+    end
+
     def initialize(options, defaults, depth)
-      super(:array, options, [:type, :initial_length])
-      unless @options[:type] && @options.key?(:initial_length)
-        raise SchemaError, 'array requires type and initial_length'
+      super(:array, options, [:type, :initial_length, :read_until, :strict_length])
+      raise SchemaError, 'array requires type' unless @options[:type]
+      if @options.key?(:initial_length) && @options.key?(:read_until)
+        raise SchemaError, 'array initial_length and read_until are mutually exclusive'
+      end
+      if @options.key?(:read_until) && @options[:read_until] != :eof && !@options[:read_until].is_a?(Proc)
+        raise SchemaError, 'array read_until must be a Proc or :eof'
+      end
+      if @options.key?(:strict_length)
+        unless @options[:strict_length] == true || @options[:strict_length] == false
+          raise SchemaError, 'array strict_length must be true or false'
+        end
+        raise SchemaError, 'array strict_length requires initial_length' unless @options.key?(:initial_length)
       end
       @type = BinData.type(@options[:type], {}, defaults, depth + 1)
       # Keep schema metadata independent of the caller's mutable [type, options].
       @options[:type] = @type
       finish
+    end
+
+    def fixed_length?; @options.key?(:initial_length); end
+    def eof?; @options[:read_until] == :eof; end
+    def sentinel?; @options[:read_until].is_a?(Proc); end
+    def strict_length?; @options.key?(:strict_length) ? @options[:strict_length] : true; end
+
+    def declared_length(owner, error_class = DecodeError)
+      fixed_length? ? length(owner, :initial_length, error_class) : 0
+    end
+
+    def termination_scope(owner, index, element, array)
+      TerminationScope.new(owner, index, element, array)
+    end
+
+    def terminated?(owner, index, value, array)
+      element = @type.expose(value, owner.element_scope(index))
+      termination_scope(owner, index, element, array).evaluate_parameter(@options[:read_until])
     end
 
     def default_value(owner, context = nil)
@@ -387,7 +460,7 @@ module BinData
         context = Context.new(limits)
       end
       context.record do
-        count = length(owner, :initial_length)
+        count = declared_length(owner)
         context.array(count)
         result = []
         count.times { |index| result << @type.default(owner.element_scope(index), context) }
@@ -396,6 +469,12 @@ module BinData
     end
 
     def normalize(value, owner)
+      if BinData.const_defined?(:Scalar) && value.is_a?(Scalar) && value.descriptor.kind == :array
+        # Keep compatible nested values (and cached Choice branches) when
+        # assigning a standalone array, while giving the recipient its own
+        # outer container.
+        return normalize_cached(value.value.dup, owner)
+      end
       raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
       context = owner.active_type_context
       context.check_array(value.length) if context
@@ -405,6 +484,9 @@ module BinData
     end
 
     def normalize_cached(value, owner, context = nil)
+      if BinData.const_defined?(:Scalar) && value.is_a?(Scalar) && value.descriptor.kind == :array
+        value = value.value.dup
+      end
       raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
       if context.nil? && owner.active_type_context
         active = owner.active_type_context
@@ -441,23 +523,75 @@ module BinData
     end
 
     def read(owner, reader, context)
+      reader.mark_position
       context.record do
-        count = length(owner, :initial_length)
-        context.array(count)
         result = []
-        count.times { |index| result << @type.read_checked(owner.element_scope(index), reader, context) }
+        if eof? || sentinel?
+          index = 0
+          loop do
+            break if eof? && reader.at_end?
+            reserve_element(index, context)
+            before = reader.bit_position
+            item = @type.read_checked(owner.element_scope(index), reader, context)
+            result << item
+            break if sentinel? && terminated?(owner, index, item, result)
+            unless reader.bit_position > before
+              raise DecodeError, 'array element did not advance input'
+            end
+            index += 1
+          end
+        else
+          count = declared_length(owner)
+          context.array(count)
+          count.times { |index| result << @type.read_checked(owner.element_scope(index), reader, context) }
+        end
         result
       end
     end
 
     def write(owner, value, writer, context)
+      writer.mark_position
       raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
       context.record do
-        count = length(owner, :initial_length, EncodeError)
-        raise EncodeError, 'array count mismatch' unless Codec.values_equal?(value.length, count)
+        count = value.length
+        if fixed_length? && strict_length? && !Codec.values_equal?(count, declared_length(owner, EncodeError))
+          raise EncodeError, 'array count mismatch'
+        end
+        raise EncodeError, 'array has no terminating element' if sentinel? && count == 0
         context.array(count)
-        value.each_with_index { |item, index| @type.write_checked(owner.element_scope(index), item, writer, context) }
+        prefix = sentinel? ? [] : nil
+        count.times do |index|
+          item = value[index]
+          before = writer.bit_position
+          @type.write_checked(owner.element_scope(index), item, writer, context)
+          terminating = false
+          if sentinel?
+            prefix << item
+            terminating = terminated?(owner, index, item, prefix)
+            if terminating && index + 1 != count
+              raise EncodeError, 'array has elements after its terminator'
+            end
+            if !terminating && index + 1 == count
+              raise EncodeError, 'array has no terminating element'
+            end
+          end
+          if (eof? || sentinel?) && !terminating && writer.bit_position <= before
+            raise EncodeError, 'array element did not advance output'
+          end
+        end
+        if eof? && writer.bit_offset != 0
+          raise EncodeError, 'EOF array must end at a complete byte boundary'
+        end
       end
+    end
+
+    def reserve_element(index, context)
+      if index >= context.limits[:max_array_length]
+        raise LimitError, 'array length limit exceeded'
+      end
+      # Reserve incrementally: rechecking the accumulated array length against
+      # the remaining cumulative budget would charge earlier elements twice.
+      context.array(1)
     end
   end
 
