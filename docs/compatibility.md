@@ -12,7 +12,10 @@ all of upstream BinData's classes or arbitrary existing schemas.
   with `le` / `be` suffixes or a per-field `endian:` option. Generic `integer`
   fields support byte-aligned widths through 65,536 bits.
 * `overflow :raise/:wrap/:saturate` defaults and per-integer overrides.
-* Standalone integer, String, and Stringz values using the same descriptors.
+* Fixed/dynamic signed and unsigned bitfields, explicit bit order, and shared
+  packing across compound boundaries; standalone bit values.
+* Standalone integer, String, and Stringz values; custom `Primitive` get/set
+  conversions and `BasePrimitive` default/read/write hooks.
 * `string` with exactly one of `length:` and `read_length:`.
 * `stringz`, optionally bounded with `max_length:` (including its terminator).
 * `record :field, type: SomeRecord` and explicitly registered type names.
@@ -21,10 +24,16 @@ all of upstream BinData's classes or arbitrary existing schemas.
 * `buffer` with explicit type/length and exact consumption; `rest` and
   `count_bytes_remaining` within known bounds.
 * Reusable `BinData.type` descriptors and explicit Record/Scalar registration.
+* Mandatory/optional/default parameters, inheritance, parent scopes and array indices.
+* Inline and standalone Struct, nested declaration blocks, and unnamed fields.
+* Choice selection/default branches, branch caching and `copy_on_change`.
+* Conditional `onlyif:`, hidden fields, and zero-wire Virtual values.
 * `initial_value:` on fields; `value:` on scalar fields; `assert:` on fields.
 
 Lengths may be nonnegative integers, symbols referring to earlier fields, or
-Ruby procs evaluated with the record as `self`. Length procs must only reference
+Ruby procs evaluated with the containing object as `self`. Declared parameters
+and helper methods also participate in resolution; custom class defaults use
+the custom object's scope. See [parameters](parameters.md). Length procs must only reference
 fields available at that point during decoding. A forward reference during
 decoding fails rather than reading a default value. Schemas and their procs are
 trusted application code; resource limits do not sandbox arbitrary Ruby code.
@@ -61,10 +70,12 @@ Unsupported options fail at declaration time.
 | String terminators | Reject embedded NUL on writing and missing NUL on reading | `stringz` can discard bytes after NUL; a bounded read may replace the last byte with NUL |
 | `stringz read_length:` | `SchemaError`; use `string` for length-delimited bytes | `read_length` does not make Stringz a length-delimited binary field |
 | Array counts | Encoded count must equal `initial_length` | Assignment can replace the array with a different count |
-| Unknown options | Rejected | Upstream also permits user-defined parameters |
+| Unknown options | Rejected unless declared by the custom type | Upstream also permits undeclared application parameters |
 | Nested type names | `record ... type:` or explicit `BinData.register` | Upstream automatically registers underscored class names |
 | Strict message read | `read_exact(String)` rejects trailing bytes | Ordinary `.read` permits remaining bytes |
 | Buffers | Strict bounds; exact consumption by default; optional padding must exist | Buffer can truncate oversized writes or accept missing unused padding |
+| Bit widths | Bounded to 1–65,536; signed one-bit values are supported | Generated signed bit classes require at least two bits |
+| Mixed bit-order size | `num_bytes` follows actual emitted bytes | Pinned upstream can undercount when bit order changes mid-record |
 | Resource limits | Shared per-operation limits on bytes, elements, depth, and seeks | Not an API-compatible copy of upstream resource behavior |
 
 `snapshot` returns hashes, arrays, and detached strings; nested records are
@@ -72,6 +83,11 @@ recursively converted. Named getters return live values, so `record.data << ...`
 and `record.items << ...` intentionally modify that record. `assign` accepts a
 hash or a record snapshot, but computed fields are read-only; to copy values
 between schemas with computed fields, assign the noncomputed inputs.
+Hidden and unnamed fields remain on the wire but are omitted from snapshots.
+Conditional fields are omitted from both wire data and snapshots when their
+condition is false. Choices retain branch state; record getters expose the
+selected value, while array-held choices use a small proxy to retain their
+cached alternatives. See [compound types](compounds.md).
 
 The same `read`/`read_exact`/`write` semantics apply to class or instance reading
 where available. `read` and `write` return the record, `to_binary_s` returns a
@@ -107,7 +123,8 @@ representation or explicit rejection for values the VM cannot represent.
 leave trailing bytes, so a larger input String is not itself a budget violation.
 `read_exact` additionally rejects any trailing bytes. `max_array_length` caps each
 array; `max_total_elements` is cumulative across all arrays, including nested
-ones; `max_depth` counts compound traversal through records, arrays, and buffers.
+ones; `max_depth` counts compound traversal through records, arrays, buffers,
+choices and custom primitive hooks.
 Cursor regions independently obey the same nesting bound. `max_seeks` caps
 position changes. Rereads and overwrites consume the byte budget again.
 
@@ -125,13 +142,14 @@ spin on `EAGAIN`, manage socket readiness, or own transport buffering.
 
 ## Remaining feature work
 
-Bitfields, IEEE floating-point fields, inline structs, choices/unions,
-conditional fields, alignment/skip directives, sentinel/EOF arrays, custom
-Primitive/BasePrimitive subclasses, parent/index parameter resolution, delayed
-I/O, and transform sections remain unimplemented. Standalone built-in values
-cover a subset of upstream's typed object API; numeric operator forwarding and
-custom primitive hooks are not claimed. Bounded byte cursors and buffers are
-implemented; they do not yet provide the complete upstream advanced I/O DSL. There is no `Marshal`-style object graph
+IEEE floating-point fields, alignment/skip directives, sentinel/EOF arrays,
+standalone typed arrays, Uint8Array, `big_and_little` class generation, automatic
+type naming/namespaces, delayed I/O and transform sections remain unimplemented.
+Standalone values and custom primitives cover a subset of upstream's typed
+object API; prototype cloning, plugin machinery and custom size overrides are
+not claimed. Bounded byte/bit cursors and buffers are implemented; direct
+seekable output and the complete upstream advanced I/O DSL remain open.
+There is no `Marshal`-style object graph
 serializer, C record generator, RPC dispatcher, or implicit serialization of
 pointers. Passing unrecognized DSL operations raises an error.
 
@@ -152,4 +170,6 @@ Relevant upstream implementation references:
 * [Type registry](https://github.com/dmendel/bindata/blob/055151897d52e94f8b703d91df3cacd0bdeba7a1/lib/bindata/registry.rb)
 
 The [source inventory](upstream-inventory.md) maps remaining surfaces to tracking
-issues. See [types](types.md) and [bounded I/O](io.md) for supported API details.
+issues. See [types](types.md), [parameters](parameters.md),
+[bitfields](bitfields.md), [compounds](compounds.md), [custom primitives](primitives.md)
+and [bounded I/O](io.md) for supported API details.

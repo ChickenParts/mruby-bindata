@@ -121,6 +121,65 @@ Standalone `String` and `Stringz` values are also available. Record getters
 continue to return ordinary Ruby values. See [types and values](docs/types.md)
 for the complete constructor, descriptor, and overflow contracts.
 
+## Packed bits, structs and choices
+
+```ruby
+class Entry < BinData::Record
+  bit3 :revision
+  bit5 :flags
+  uint8 :kind
+  choice :payload, selection: :kind do
+    uint32le 1
+    struct 2 do
+      uint16be :width
+      uint16be :height
+    end
+  end
+  virtual :enabled, value: -> { (flags & 1) != 0 }
+end
+
+entry = Entry.new(revision: 2, flags: 1, kind: 2,
+                  payload: {width: 320, height: 200})
+entry.to_binary_s  # => "\x41\x02\x01\x40\x00\xc8"
+entry.payload.width # => 320
+entry.enabled       # => true
+```
+
+Signed and unsigned bitfields support fixed or dynamic widths through 65,536
+bits, both bit orders, and the same overflow policies as byte integers. Adjacent
+bitfields remain packed across nested records and arrays. Byte operations,
+order changes, seeks, and region boundaries align to a fresh byte. See
+[bitfields](docs/bitfields.md) for the precise padding and cursor rules.
+
+Choices retain a separate value for each selection; `copy_on_change: true`
+converts the previous value into the new representation. Inline/standalone
+structs, anonymous fields, `onlyif:`, `hide`, and zero-wire `virtual` fields are
+covered in [compound types](docs/compounds.md).
+
+## Reusable custom primitives
+
+```ruby
+class PascalString < BinData::Primitive
+  uint8 :byte_count, value: -> { data.bytesize }
+  string :data, read_length: :byte_count
+
+  def get; data; end
+  def set(value); self.data = value; end
+end
+
+PascalString.new('hello').to_binary_s # => "\x05hello"
+```
+
+`Primitive` converts a private record through `get` and `set`.
+`BasePrimitive` supplies custom default/read/write hooks for formats such as
+variable-length integers. Both work as standalone values, fields, array
+elements, and bounded-buffer children. See [custom primitives](docs/primitives.md).
+
+Record and scalar subclasses can declare mandatory, optional and default
+parameters. Supplied expressions resolve through their containing object;
+class defaults use the custom type's own scope. Array element expressions have
+an independent `index`. See [parameter evaluation](docs/parameters.md).
+
 ## Recursive arrays and bounded regions
 
 ```ruby
@@ -161,12 +220,17 @@ budgets. `rest` on an unknown-size stream fails before reading; provide a bounde
 | Integers | Named byte widths 8–128, generic byte widths through 65,536 bits; signed/unsigned and LE/BE |
 | Overflow | Record defaults and per-field/standalone `:raise`, `:wrap`, `:saturate` |
 | Standalone values | `Uint24le.new`, `Uint.new(bits: ...)`, `Int`, `String`, `Stringz` |
+| Bitfields | `bitN`, `sbitN`, `le` / `be`, dynamic `nbits:`, standalone `BitN` / `SbitN` |
+| Custom primitives | Record-backed `Primitive#get/#set`; `BasePrimitive` read/write/default hooks |
 | Descriptors | Reusable `BinData.type(type, parameters)` and `field descriptor, :name` |
+| Parameters | Mandatory/optional/default declarations, inheritance, lazy parent/index scopes |
 | Byte order | `endian :little` / `:big`, or an explicit integer type |
 | Binary strings | `string :name, length: n` or `read_length: n/:field/proc` |
 | NUL-terminated text | `stringz :name`, optionally `max_length:` including the NUL |
 | Nested records | `record :name, type: RecordClass`, or explicit type registration |
-| Arrays | Fixed-count recursive types using `type: [type, parameters]` |
+| Structs and choices | Inline/standalone `Struct`, `Choice`, tagged alternatives and `copy_on_change` |
+| Conditional and virtual fields | `onlyif:`, `hide`, anonymous declarations, `virtual` |
+| Arrays | Fixed-count recursive types using `type: [type, parameters]` or contained blocks |
 | Bounded I/O | `buffer`, `rest`, `count_bytes_remaining`, `Reader`/`Writer` regions and bounded seeks |
 | Defaults and computed values | `initial_value:`, `value:` (constant or Proc) |
 | Validation | `assert: expected_value` or `assert: ->(value) { ... }` |
@@ -176,6 +240,8 @@ budgets. `rest` on an unknown-size stream fails before reading; provide a bounde
 
 Scalar getters return ordinary Ruby values, arrays return Ruby arrays, and
 nested records return record instances. Standalone typed wrappers are opt-in.
+Array-held choices retain a small value proxy to preserve their branch state;
+record choice getters expose the selected ordinary value or nested Record.
 Schemas lock when first instantiated; subclasses inherit a separate field list.
 
 ## Bounds and errors
@@ -258,7 +324,10 @@ on a physical 32-bit CPU.
 
 * `mrblib/bindata.rb`: schemas and records.
 * `mrblib/bindata_types.rb`, `bindata_values.rb`: shared descriptors and standalone values.
+* `mrblib/bindata_context.rb`: inherited parameters and parent/index evaluation.
 * `mrblib/bindata_codec.rb`, `bindata_io.rb`: integer codecs, budgets, and bounded cursors.
+* `mrblib/bindata_x_bits.rb`, `bindata_y_compounds.rb`, `bindata_z_primitives.rb`:
+  packed bits, compound declarations, and custom primitive hooks.
 * `src/codec.c`, `include/mruby-bindata/codec.h`: standalone C99 codecs with
   bounded cursors, explicit byte order, and sticky errors.
 * `src/mruby_bindata.c`: mruby binding using 16-bit limbs, independent of
@@ -267,9 +336,10 @@ on a physical 32-bit CPU.
 * `docs/`: compatibility contract, validation, and development roadmap.
 
 The C cursor API is usable without a Ruby VM. The DSL currently executes in Ruby;
-it does not compile entire records into native descriptors. C record generation,
-bitfields, floating point, choices, conditional fields, alignment, and custom
-primitive classes are tracked in [the roadmap](docs/roadmap.md).
+it does not compile entire records into native descriptors. Remaining P0 work
+includes sentinel/EOF arrays, endian variant generation, layout directives,
+delayed I/O and sections/transforms. Floating point, the remaining upstream
+object API, and C record generation are also tracked in [the roadmap](docs/roadmap.md).
 
 MIT licensed. The API is inspired by [dmendel/bindata](https://github.com/dmendel/bindata);
 this implementation is maintained independently by ChickenParts.

@@ -20,10 +20,11 @@ module BinData
 
   # Fields name an immutable, reusable type descriptor. Instances own all values.
   class Field
-    attr_reader :name, :descriptor
+    attr_reader :name, :key, :descriptor
 
     def initialize(name, descriptor)
-      @name, @descriptor = name, descriptor
+      @name, @descriptor = (name == '' ? nil : name), descriptor
+      @key = @name || self
       freeze
     end
 
@@ -65,6 +66,10 @@ module BinData
       def add_field(field)
         raise SchemaError, 'schema is already in use' if @schema_locked
         name = field.name
+        if name.nil?
+          fields << field
+          return field
+        end
         valid = name.is_a?(Symbol) && !name.to_s.empty?
         if valid
           name.to_s.bytes.each_with_index do |byte, index|
@@ -76,7 +81,7 @@ module BinData
         unless valid
           raise SchemaError, 'field names must be Symbols containing Ruby identifiers'
         end
-        if fields.any? { |f| f.name == name } || instance_methods.include?(name) || private_instance_methods.include?(name)
+        if fields.any? { |f| f.name == name } || parameter_names.include?(name) || instance_methods.include?(name) || private_instance_methods.include?(name)
           raise SchemaError, "duplicate or reserved field name #{name}"
         end
         fields << field
@@ -102,58 +107,97 @@ module BinData
       end
 
       # Use the same descriptor factory for fields, array elements and values.
-      def field(type, name, options = {})
-        add_field(Field.new(name, BinData.type(type, options, :endian => endian, :overflow => overflow)))
+      def field(type, name = nil, options = {}, &block)
+        if name.is_a?(::Hash)
+          raise ArgumentError, 'unnamed field options supplied twice' unless options.empty?
+          name, options = nil, name
+        end
+        defaults = {:endian => endian, :overflow => overflow}
+        type, options = CompoundDSL.prepare(type, options, defaults, &block) if block
+        add_field(Field.new(name, BinData.type(type, options, defaults)))
       end
 
-      def integer(name, options = {})
+      def integer(name = nil, options = {})
         field(:integer, name, options)
       end
 
-      def string(name, options = {}); field(:string, name, options); end
-      def stringz(name, options = {}); field(:stringz, name, options); end
-      def array(name, options = {}); field(:array, name, options); end
-      def rest(name, options = {}); field(:rest, name, options); end
-      def count_bytes_remaining(name, options = {}); field(:count_bytes_remaining, name, options); end
-      def buffer(name, options = {}); field(:buffer, name, options); end
+      def string(name = nil, options = {}); field(:string, name, options); end
+      def stringz(name = nil, options = {}); field(:stringz, name, options); end
+      def array(name = nil, options = {}, &block); field(:array, name, options, &block); end
+      def rest(name = nil, options = {}); field(:rest, name, options); end
+      def count_bytes_remaining(name = nil, options = {}); field(:count_bytes_remaining, name, options); end
+      def buffer(name = nil, options = {}, &block); field(:buffer, name, options, &block); end
 
-      def record(name, options = {})
-        raise SchemaError, 'record requires a type' unless options.is_a?(Hash) && options[:type]
-        field(:record, name, options)
+      def record(name = nil, options = {}, &block)
+        field(:record, name, options, &block)
       end
 
       def method_missing(name, *args, &block)
-        type = BinData.lookup(name)
-        return super unless type
-        raise SchemaError, 'typed fields do not take a block' if block
-        unless args.length == 1 || args.length == 2
-          raise ArgumentError, 'typed field expects a name and optional options'
+        return super unless BinData.known_type?(name)
+        unless args.length <= 2
+          raise ArgumentError, 'typed field expects an optional name and options'
         end
-        field(type, args[0], args[1] || {})
+        field(name, args[0], args[1] || {}, &block)
       end
 
       def respond_to_missing?(name, include_private = false)
-        !!BinData.lookup(name) || super
+        BinData.known_type?(name) || super
+      end
+
+      def hide(*names)
+        raise SchemaError, 'schema is already in use' if @schema_locked
+        names.each { |name| raise SchemaError, 'hidden field names must be Symbols' unless name.is_a?(Symbol) }
+        @hidden_fields = (hidden_fields + names).uniq.freeze
+      end
+
+      def hidden_fields
+        inherited = superclass.respond_to?(:hidden_fields) ? superclass.hidden_fields : []
+        (inherited + (@hidden_fields || [])).uniq
       end
 
       def finalize_schema
         return if @schema_locked
         seen = {}
-        names = fields.map { |field| field.name }
+        names = fields.map { |field| field.name }.select { |name| !name.nil? }
+        names.each do |name|
+          raise SchemaError, "field and parameter share the name #{name}" if parameter_names.include?(name)
+        end
+        hidden_fields.each { |name| raise SchemaError, "unknown hidden field #{name}" unless names.include?(name) }
+        parameter_names.each { |name| seen[name] = true }
         fields.each do |field|
           field.descriptor.validate_references(seen, names)
-          seen[field.name] = true
+          seen[field.name] = true if field.name
         end
         fields.freeze
+        lock_parameters!
         @schema_locked = true
       end
 
-      def read(source, options = {})
-        new.read(source, options)
+      def read(source, parameters = {}, limits = nil)
+        object, limits = prepare_read(parameters, limits)
+        object.read(source, limits)
       end
 
-      def read_exact(source, options = {})
-        new.read_exact(source, options)
+      def read_exact(source, parameters = {}, limits = nil)
+        object, limits = prepare_read(parameters, limits)
+        object.read_exact(source, limits)
+      end
+
+      def prepare_read(parameters, limits)
+        raise ArgumentError, 'read parameters must be a Hash' unless parameters.is_a?(::Hash)
+        if limits.nil?
+          supplied, limits = {}, {}
+          parameters.each do |name, value|
+            if parameter_names.include?(name)
+              supplied[name] = value
+            else
+              limits[name] = value
+            end
+          end
+          parameters = supplied
+        end
+        object = parameter_names.empty? && parameters.empty? ? new : new({}, parameters)
+        [object, limits]
       end
     end
 
@@ -170,15 +214,20 @@ module BinData
       end
     end
     INTEGER_TYPES.each do |name, spec|
-      define_singleton_method(name) do |field_name, options = {}|
+      define_singleton_method(name) do |field_name = nil, options = {}|
         field(name, field_name, options)
       end
       spec.freeze
     end
     INTEGER_TYPES.freeze
 
-    def initialize(values = {})
+    def initialize(values = {}, parameters = {})
       self.class.finalize_schema
+      raise SchemaError, 'record parameters must be a Hash' unless parameters.is_a?(::Hash)
+      parameters.each_key do |name|
+        raise SchemaError, "unknown record parameter #{name}" unless self.class.parameter_names.include?(name)
+      end
+      __initialize_parameters(parameters)
       @values = {}
       @evaluating = {}
       @reading = false
@@ -213,9 +262,10 @@ module BinData
         reader = Reader.new(source, context)
       end
       # Decode into a fresh object, so failed reads do not leave a half-updated record.
-      decoded = self.class.new
+      decoded = fresh_record
       decoded.decode_record(reader, context)
       @values = decoded.instance_variable_get(:@values)
+      rebind_values
       self
     end
 
@@ -223,10 +273,11 @@ module BinData
       raise TypeError, 'read_exact requires a String' unless source.is_a?(::String)
       context = Context.new(options)
       reader = Reader.new(source, context)
-      decoded = self.class.new
+      decoded = fresh_record
       decoded.decode_record(reader, context)
       raise DecodeError, 'trailing bytes after record' unless reader.offset == source.bytesize
       @values = decoded.instance_variable_get(:@values)
+      rebind_values
       self
     end
 
@@ -259,24 +310,37 @@ module BinData
       "#<#{self.class}: #{snapshot.inspect}>"
     end
 
+    def field_names(include_hidden = false)
+      self.class.fields.select do |field|
+        field.name && (include_hidden || !hidden_field?(field))
+      end.map { |field| field.name }
+    end
+
     # Internal traversal methods are public so nested records avoid reflection.
     def decode_record(reader, context)
       with_context(context) do
         @reading = true
         @type_validations = []
+        @skipped_fields = {}
         begin
-          self.class.fields.each { |field| @values[field.name] = decode_field(field, reader, context) }
-          self.class.fields.each { |field| check_assertion(field, @values[field.name], DecodeError) }
+          self.class.fields.each do |field|
+            if field.descriptor.included?(self)
+              @values[field.key] = decode_field(field, reader, context)
+            else
+              @values.delete(field.key)
+              @skipped_fields[field.key] = true
+            end
+          end
         ensure
           @reading = false
         end
         self.class.fields.each do |field|
-          if field.descriptor.computed? && !Codec.values_equal?(@values[field.name], get_field(field))
-            raise DecodeError, "#{field.name} does not match its computed value"
-          end
+          next if @skipped_fields[field.key]
+          field.descriptor.check_value(self, @values[field.key], DecodeError)
         end
-        @type_validations.each { |entry| entry[0].check_value(self, entry[1], DecodeError) }
+        @type_validations.each { |entry| entry[0].check_value(entry[2], entry[1], DecodeError) }
         @type_validations = nil
+        @skipped_fields = nil
       end
       self
     end
@@ -284,8 +348,9 @@ module BinData
     def encode_record(writer, context)
       with_context(context) do
         self.class.fields.each do |field|
-          value = get_field(field)
-          check_assertion(field, value, EncodeError)
+          next unless field.descriptor.included?(self)
+          value = get_field(field, true)
+          field.descriptor.check_value(self, value, EncodeError)
           encode_field(field, value, writer, context)
         end
       end
@@ -295,6 +360,7 @@ module BinData
       result = {}
       with_context(context) do
         self.class.fields.each do |field|
+          next unless field.name && !hidden_field?(field) && field.descriptor.included?(self)
           result[field.name] = snapshot_value(get_field(field), context)
         end
       end
@@ -306,16 +372,32 @@ module BinData
     def copy_with_context(context)
       result = nil
       context.record do
-        result = self.class.new
-        @values.each do |name, value|
-          next if find_field(name).descriptor.computed?
-          result[name] = copy_default(value, context)
+        result = fresh_record
+        self.class.fields.each do |field|
+          next if field.descriptor.computed? || !@values.key?(field.key)
+          result.__send__(:set_field, field, copy_default(@values[field.key], context))
         end
       end
       result
     end
 
     private
+
+    def fresh_record
+      result = self.class.parameter_names.empty? ? self.class.new : self.class.new({}, @parameter_inputs)
+      result.__bind(@parent, @index)
+    end
+
+    def rebind_values
+      self.class.fields.each do |field|
+        next unless @values.key?(field.key)
+        @values[field.key] = field.descriptor.normalize_cached(@values[field.key], self)
+      end
+    end
+
+    def hidden_field?(field)
+      field.options[:hide] == true || self.class.hidden_fields.include?(field.name)
+    end
 
     def with_context(context)
       previous = @active_context
@@ -328,7 +410,7 @@ module BinData
     end
 
     def copy_default(value, context)
-      if value.is_a?(Record)
+      if value.respond_to?(:copy_with_context)
         value.copy_with_context(context)
       elsif value.is_a?(::Array)
         context.record do
@@ -350,7 +432,7 @@ module BinData
 
     def find_field(name)
       name = name.to_sym if name.is_a?(::String)
-      field = self.class.fields.find { |f| f.name == name }
+      field = self.class.fields.find { |f| f.name && f.name == name }
       raise ArgumentError, "unknown field #{name}" unless field
       field
     end
@@ -368,31 +450,30 @@ module BinData
       value
     end
 
-    def get_field(field)
+    def get_field(field, raw = false)
       computed = !@reading && field.descriptor.computed?
-      if !computed && @values.key?(field.name)
-        value = @values[field.name]
+      if !computed && @values.key?(field.key)
+        value = @values[field.key]
         value = field.descriptor.normalize_cached(value, self)
-        @values[field.name] = value
-        return value
+        @values[field.key] = value
+        return raw ? value : field.descriptor.expose(value, self)
       end
-      raise DecodeError, "#{field.name} has not been decoded yet" if @reading
-      raise SchemaError, "cyclic value/default for #{field.name}" if @evaluating[field.name]
-      @evaluating[field.name] = true
+      if @reading && !(@skipped_fields && @skipped_fields[field.key])
+        raise DecodeError, "#{field.name} has not been decoded yet"
+      end
+      raise SchemaError, "cyclic value/default for #{field.name}" if @evaluating[field.key]
+      @evaluating[field.key] = true
       begin
         if computed
-          return field.descriptor.computed_value(self)
-        elsif field.options.key?(:initial_value)
-          initial = evaluate(field.options[:initial_value])
-          @active_context.check_array(initial.length) if @active_context && initial.is_a?(::Array)
-          copy_context = default_copy_context
-          value = coerce(field, copy_default(initial, copy_context))
+          value = field.descriptor.computed_value(self)
+          return raw ? value : field.descriptor.expose(value, self)
         else
           value = default_value(field)
         end
-        @values[field.name] = value
+        @values[field.key] = value
+        raw ? value : field.descriptor.expose(value, self)
       ensure
-        @evaluating.delete(field.name)
+        @evaluating.delete(field.key)
       end
     end
 
@@ -402,7 +483,7 @@ module BinData
 
     def set_field(field, value)
       raise ArgumentError, "computed field #{field.name} is read-only" if field.descriptor.computed?
-      @values[field.name] = coerce(field, value)
+      @values[field.key] = field.descriptor.assign(@values[field.key], value, self)
     end
 
     def coerce(field, value)
@@ -428,13 +509,19 @@ module BinData
     end
 
     def snapshot_value(value, context)
-      if value.is_a?(Record)
+      if value.respond_to?(:snapshot_with_context)
         value.snapshot_with_context(context)
       elsif value.is_a?(::Array)
         context.record do
           context.array(value.length)
           value.map { |item| snapshot_value(item, context) }
         end
+      elsif value.is_a?(::Hash)
+        result = {}
+        context.record do
+          value.each { |key, item| result[key] = snapshot_value(item, context) }
+        end
+        result
       elsif value.is_a?(::String)
         value.dup
       else
@@ -442,18 +529,10 @@ module BinData
       end
     end
 
-    # Descriptor evaluation is intentionally limited to its containing value.
-    # Broader parent/parameter resolution is tracked independently.
     public
 
     def evaluate_parameter(expression)
-      if expression.is_a?(Symbol)
-        self[expression]
-      elsif expression.is_a?(Proc)
-        instance_exec(&expression)
-      else
-        expression
-      end
+      super
     end
 
     def type_context
@@ -478,11 +557,11 @@ module BinData
       Context.new(limits)
     end
 
-    def defer_type_validation(descriptor, value)
+    def defer_type_validation(descriptor, value, scope = self)
       if @reading
-        @type_validations << [descriptor, value]
+        @type_validations << [descriptor, value, scope]
       else
-        descriptor.check_value(self, value, DecodeError)
+        descriptor.check_value(scope, value, DecodeError)
       end
     end
   end

@@ -32,13 +32,50 @@ Implemented on the reusable descriptor and cursor foundations:
 These complete the integer feature scope in #3 and advance #2, #5, #6, #10,
 and #17. The latter issues remain open for their remaining acceptance criteria.
 
+## Second P0 feature batch
+
+Implemented on the shared descriptor and cursor foundations:
+
+* Fixed and dynamic signed/unsigned bitfields from 1 through 65,536 bits,
+  both bit orders, standalone classes, cross-field packing and explicit
+  alignment at byte operations and bounded-region boundaries.
+* Inherited mandatory, optional and default parameter declarations; lazy
+  parameter/field/method resolution, parent binding and array element indices.
+* Record-backed `Primitive#get/#set` and `BasePrimitive` read/write/default
+  hooks, reusable in records, arrays, choices and bounded buffers.
+* Inline and standalone Struct, inline array/buffer declaration blocks,
+  unnamed fields and mixed explicit endian fields.
+* Choice alternatives and explicit fallbacks, independently cached branches,
+  `copy_on_change`, reusable/standalone choices, `onlyif`, Virtual and hidden
+  fields.
+* Expanded upstream coverage through `tools/upstream_features.rb`, bringing
+  the differential suite to 296 cases. One mixed bit-order fixture explicitly
+  checks a size difference: both implementations emit four bytes, while
+  upstream reports three and the local implementation reports four.
+
+This implements the bounded feature scope of #4 and the choice/conditional
+field scope of #8. It advances #2, #5, #6, #7, #10 and #17 without treating their
+remaining upstream APIs as complete. See the
+[compatibility inventory](upstream-inventory.md) for supported semantics and
+deliberate differences.
+
 ## Next: upstream feature parity
 
-Finish the shared parameter/parent/index resolver and custom primitive hooks,
-then build bitfields, inline structs, sentinel/EOF arrays, choices, and layout
-operations on those foundations. Continue advanced file-format I/O through
-sections, delayed offsets, pattern skips, and optional transforms. These remain
-P0 work; they do not depend on finishing lower-priority performance features.
+Continue the highest-priority compound and file-format work on the implemented
+parameter, primitive and bit cursor foundations:
+
+| Area | Remaining work |
+| --- | --- |
+| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | Sentinel and EOF read modes, standalone Array, Uint8Array and the growing typed-array API. Specify partial-element EOF behavior explicitly. |
+| Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | Upstream `endian :big_and_little` generated variants and their schema behavior. |
+| Layout [#9](https://github.com/ChickenParts/mruby-bindata/issues/9) | Padding/alignment declarations, Skip length/absolute offset and field offsets. |
+| Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | Direct streaming output and standalone Buffer/Rest/CountBytesRemaining wrapper APIs. Preserve shared limits and explicit completion behavior. |
+| Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | DelayedIO, explicit/automatic delayed reads and writes, and Skip until_valid. |
+| Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | Section factories and the transform lifecycle, followed by optional adapters. |
+| Registry/parameters [#2](https://github.com/ChickenParts/mruby-bindata/issues/2) | Automatic type naming, namespace/prefix search and remaining parameter compatibility rules. |
+| Primitive lifecycle [#5](https://github.com/ChickenParts/mruby-bindata/issues/5) | The complete Base API, prototype/initialization behavior and custom sizing hooks. |
+
+These remain P0 work; they do not depend on lower-priority performance features.
 
 See the [feature-parity tracker](https://github.com/ChickenParts/mruby-bindata/issues/1)
 for prioritized type-system, compound-layout, and advanced I/O work. Keep
@@ -59,11 +96,12 @@ arbitrary Ruby cannot be translated into portable C by assuming a field name.
 
 ## Additional format features
 
-* Bitfields with explicit bit order and byte-boundary behavior.
 * IEEE 32/64-bit floating point with build capability checks and exact special
   value fixtures.
-* Tagged choices and conditional fields, with unknown-tag behavior specified.
-* Padding/alignment, custom primitive adapters, and sentinel/EOF arrays.
+* String padding/trimming/truncation options and remaining assertion semantics.
+* Inspection, debug names, field tracing and complete reflection APIs.
+* Optional compression and transformation adapters after their common lifecycle
+  and bounded I/O contracts are established.
 * Optional nonallocating size calculation and compiled schema descriptors after
   profiling demonstrates which operations matter.
 

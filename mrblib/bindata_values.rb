@@ -1,6 +1,88 @@
 # Standalone values use the same descriptors and budgets as record fields.
 module BinData
+  # Declared scalar parameters belong to the scalar's own lazy scope even when
+  # the enclosing record exposes only its plain Ruby value.
+  class ParameterizedType < Type
+    STANDARD_OPTIONS = [:initial_value, :value, :assert, :onlyif, :hide,
+                        :bits, :nbits, :signed, :endian, :bit_order, :overflow,
+                        :length, :read_length, :initial_length, :max_length,
+                        :type, :exact, :fields, :choices, :selection, :copy_on_change].freeze
+    EXPRESSION_OPTIONS = [:initial_value, :value, :onlyif, :bits, :nbits,
+                          :length, :read_length, :initial_length, :max_length, :selection].freeze
+    SIZE_OPTIONS = [:bits, :nbits, :length, :read_length, :initial_length, :max_length].freeze
+
+    def initialize(klass, parameters, defaults)
+      @scalar_class = klass
+      @parameters = parameters.dup.freeze
+      merged = klass.prepare_parameters(parameters)
+      options = {}
+      merged.each do |name, value|
+        options[name] = value if STANDARD_OPTIONS.include?(name) || !klass.parameter_names.include?(name)
+      end
+      # A field's supplied expressions belong to its containing object. Class
+      # defaults belong to the scalar instance, where custom parameters live.
+      parameters.each do |name, expression|
+        if EXPRESSION_OPTIONS.include?(name) && (expression.is_a?(Proc) || expression.is_a?(Symbol))
+          options[name] = lambda do
+            evaluator = parent || self
+            evaluator.evaluate_parameter(expression)
+          end
+        elsif name == :assert && expression.is_a?(Proc)
+          options[name] = lambda do |value|
+            evaluator = parent || self
+            expression.arity == 0 ? evaluator.instance_exec(&expression) : evaluator.instance_exec(value, &expression)
+          end
+        end
+      end
+      inner = BinData.type(klass.type_spec, options, defaults)
+      super(inner.kind, merged, klass.parameter_names + inner.options.keys)
+      @type = inner
+      @bits, @signed, @endian = inner.bits, inner.signed, inner.endian
+      finish
+    end
+
+    def scope(owner)
+      owner.is_a?(@scalar_class) ? owner : @scalar_class.new(@parameters, nil, owner)
+    end
+
+    def validate_references(seen, names)
+      (SIZE_OPTIONS + [:onlyif, :selection]).each do |key|
+        expression = @parameters[key]
+        if expression.is_a?(Symbol) && names.include?(expression) && !seen[expression]
+          raise SchemaError, "#{key} must refer to an earlier field"
+        end
+      end
+      local = seen.dup
+      @scalar_class.parameter_names.each { |name| local[name] = true }
+      @type.validate_references(local, names)
+    end
+    def validate_owner_references(owner)
+      evaluator = owner.is_a?(@scalar_class) && owner.parent ? owner.parent : owner
+      SIZE_OPTIONS.each do |key|
+        expression = @parameters[key]
+        if expression.is_a?(Symbol) && !evaluator.__can_resolve_parameter_name?(expression)
+          raise SchemaError, "unknown #{key} parameter or field #{expression}"
+        end
+      end
+      @type.validate_owner_references(scope(owner))
+    end
+    def default(owner, context = nil); @type.default(scope(owner), context); end
+    def normalize(value, owner); @type.normalize(value, scope(owner)); end
+    def normalize_cached(value, owner, context = nil); @type.normalize_cached(value, scope(owner), context); end
+    def expose(value, owner); @type.expose(value, scope(owner)); end
+    def assign(current, value, owner); @type.assign(current, value, scope(owner)); end
+    def computed?; @type.computed?; end
+    def computed_value(owner); @type.computed_value(scope(owner)); end
+    def included?(owner); @type.included?(scope(owner)); end
+    def check_value(owner, value, error_class); @type.check_value(scope(owner), value, error_class); end
+    def read(owner, reader, context); @type.read(scope(owner), reader, context); end
+    def write(owner, value, writer, context); @type.write(scope(owner), value, writer, context); end
+  end
+
   class Scalar
+    extend ParameterDeclarations
+    include Parameterized
+
     class << self
       def type_spec(spec = nil)
         if spec
@@ -14,7 +96,13 @@ module BinData
 
       def descriptor(options = {}, defaults = {})
         raise SchemaError, 'Scalar requires a concrete type' unless type_spec
-        BinData.type(type_spec, options, defaults)
+        result = if parameter_names.empty?
+          BinData.type(type_spec, options, defaults)
+        else
+          ParameterizedType.new(self, options, defaults)
+        end
+        lock_parameters!
+        result
       end
 
       def read(source, parameters = {}, limits = {})
@@ -29,20 +117,23 @@ module BinData
     attr_reader :descriptor
 
     def initialize(*args)
-      raise ArgumentError, 'expected an optional value and parameters Hash' if args.length > 2
+      raise ArgumentError, 'expected an optional value, parameters Hash, and parent' if args.length > 3
       assigned = !args.empty? && !args[0].is_a?(::Hash)
       parameters = assigned ? (args[1] || {}) : (args[0] || {})
       raise ArgumentError, 'parameters must be a Hash' unless parameters.is_a?(::Hash)
-      raise ArgumentError, 'a parameters Hash must be the last argument' if !assigned && args.length > 1
+      raise ArgumentError, 'a parameters Hash must be the last argument' if !assigned && args.length > 1 && !args[1].nil?
+      __bind(args[2]) if args.length == 3
+      __initialize_parameters(parameters)
       @descriptor = self.class.descriptor(parameters)
       @descriptor.validate_references({}, [])
+      @descriptor.validate_owner_references(self)
       clear
       assign(args[0]) if assigned
     end
 
     def assign(new_value)
-      raise ArgumentError, 'computed values are read-only' if @descriptor.options.key?(:value)
-      @value = @descriptor.normalize(new_value, self)
+      raise ArgumentError, 'computed values are read-only' if @descriptor.computed?
+      @value = @descriptor.assign(@value, new_value, self)
       @assigned = @materialized = true
       self
     end
@@ -50,8 +141,11 @@ module BinData
     def value=(new_value); assign(new_value); end
 
     def value
-      computed = @descriptor.options.key?(:value)
-      return @value if @materialized && !computed
+      computed = @descriptor.computed?
+      if @materialized && !computed
+        @value = @descriptor.normalize_cached(@value, self)
+        return @descriptor.expose(@value, self)
+      end
       raise SchemaError, 'cyclic scalar value/default' if @evaluating
       @evaluating = true
       begin
@@ -60,15 +154,20 @@ module BinData
           @value = result
           @materialized = true
         end
-        result
+        @descriptor.expose(result, self)
       ensure
         @evaluating = false
       end
     end
 
     def snapshot
-      result = value
-      result.is_a?(::String) ? result.dup : result
+      snapshot_with_context(type_context)
+    end
+
+    def snapshot_with_context(context)
+      with_scalar_context(context) do
+        copy_scalar_value(value, context, true)
+      end
     end
 
     def clear
@@ -91,9 +190,11 @@ module BinData
     def to_binary_s(limits = {})
       context = Context.new(limits)
       writer = Writer.new(context)
-      result = value
-      check_assertion(result, EncodeError)
-      @descriptor.write(self, result, writer, context)
+      with_scalar_context(context) do
+        result = raw_value
+        @descriptor.check_value(self, result, EncodeError)
+        @descriptor.write(self, result, writer, context)
+      end
       writer.bytes
     end
 
@@ -124,25 +225,65 @@ module BinData
     def ==(other); Codec.values_equal?(value, other.is_a?(Scalar) ? other.value : other); end
 
     def evaluate_parameter(expression)
-      if expression.is_a?(Proc)
-        instance_exec(&expression)
-      elsif expression.is_a?(Symbol)
-        raise SchemaError, 'standalone scalar parameters cannot refer to record fields'
+      super
+    end
+
+    def type_context; @active_context || (@parent && @parent.type_context) || Context.new({}); end
+    def active_type_context; @active_context || (@parent && @parent.active_type_context); end
+    def copy_type_default(value, context = nil)
+      copy_scalar_value(value, context || default_copy_context, false)
+    end
+    def default_copy_context
+      active = active_type_context
+      active ? Context.new(active.limits.merge(:max_depth => active.remaining_depth, :max_total_elements => active.remaining_elements)) : Context.new({})
+    end
+    def defer_type_validation(descriptor, value, scope = self)
+      if @parent
+        @parent.defer_type_validation(descriptor, value, scope)
       else
-        expression
+        descriptor.check_value(scope, value, DecodeError)
       end
     end
 
-    def type_context; Context.new({}); end
-    def active_type_context; nil; end
-    def copy_type_default(value, context = nil)
-      value.is_a?(::String) ? value.dup : value
-    end
-    def defer_type_validation(descriptor, value)
-      descriptor.check_value(self, value, DecodeError)
+    private
+
+    def copy_scalar_value(value, context, snapshot)
+      if snapshot && value.respond_to?(:snapshot_with_context)
+        value.snapshot_with_context(context)
+      elsif !snapshot && value.respond_to?(:copy_with_context)
+        value.copy_with_context(context)
+      elsif value.is_a?(::Array)
+        context.record do
+          context.array(value.length)
+          value.map { |item| copy_scalar_value(item, context, snapshot) }
+        end
+      elsif value.is_a?(::Hash)
+        result = {}
+        context.record do
+          value.each { |key, item| result[key] = copy_scalar_value(item, context, snapshot) }
+        end
+        result
+      elsif value.is_a?(::String)
+        value.dup
+      else
+        value
+      end
     end
 
-    private
+    def raw_value
+      result = value
+      @descriptor.computed? ? result : @value
+    end
+
+    def with_scalar_context(context)
+      previous = @active_context
+      @active_context = context
+      begin
+        yield
+      ensure
+        @active_context = previous
+      end
+    end
 
     def read_value(source, limits, exact)
       if source.is_a?(Reader)
@@ -152,11 +293,11 @@ module BinData
         context = Context.new(limits)
         reader = Reader.new(source, context)
       end
-      decoded = @descriptor.read(self, reader, context)
-      raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
-      check_assertion(decoded, DecodeError)
-      if @descriptor.options.key?(:value) && !Codec.values_equal?(decoded, value)
-        raise DecodeError, 'scalar does not match its computed value'
+      decoded = nil
+      with_scalar_context(context) do
+        decoded = @descriptor.read(self, reader, context)
+        raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
+        @descriptor.check_value(self, decoded, DecodeError)
       end
       @value = decoded
       @assigned = @materialized = true

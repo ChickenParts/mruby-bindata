@@ -81,6 +81,22 @@ module BinData
   class ByteCursor
     attr_reader :offset, :length, :context
 
+    # Byte offsets count bytes already touched. A partial byte is therefore
+    # included in offset; bit_offset identifies the bits used within that byte.
+    def bit_offset
+      ensure_access
+      @bit_used
+    end
+
+    # Readers discard unread bits; writers have already stored zeroes in the
+    # unused positions. Alignment never seeks or charges the same byte twice.
+    def align_byte
+      ensure_access
+      @bit_used = 0
+      @bit_byte = 0
+      self
+    end
+
     def remaining
       ensure_access
       raise CapabilityError, 'cursor size is unknown; supply an explicit length' if @length.nil?
@@ -109,9 +125,13 @@ module BinData
       if target < 0 || target > seek_end
         raise cursor_error, 'seek is outside the cursor bounds'
       end
-      return @offset if target == @offset
+      if target == @offset
+        align_byte
+        return @offset
+      end
       @context.seek
       seek_to(target)
+      align_byte
       move_to(target)
       @offset
     end
@@ -126,6 +146,7 @@ module BinData
       if exact && @offset != @length
         raise cursor_error, "region has #{@length - @offset} unconsumed bytes"
       end
+      align_byte
       finish_remaining unless exact
       close
       @parent || self
@@ -136,6 +157,7 @@ module BinData
     def close
       return self if @closed
       @child.close if @child
+      align_byte
       @closed = true
       @parent.send(:release_child, self) if @parent
       self
@@ -160,6 +182,9 @@ module BinData
       @context, @length, @start, @parent = context, length, start, parent
       @region_depth = parent ? parent.instance_variable_get(:@region_depth) + 1 : 0
       @offset = 0
+      @bit_used = 0
+      @bit_byte = 0
+      @bit_order = nil
       @child = nil
       @closed = false
     end
@@ -202,6 +227,14 @@ module BinData
       if @region_depth >= @context.limits[:max_depth]
         raise LimitError, 'max_depth exceeded for cursor regions'
       end
+    end
+
+    def check_bits(nbits, order)
+      BitCodec.validate_width(nbits)
+      BitCodec.validate_order(order)
+      available = @bit_order == order && @bit_used > 0 ? 8 - @bit_used : 0
+      extra = nbits - available
+      check_count(extra > 0 ? (extra + 7) / 8 : 0)
     end
 
     def move_to(position)
@@ -336,6 +369,49 @@ module BinData
     def read(count)
       ensure_access
       check_count(count)
+      align_byte
+      read_bytes(count)
+    end
+
+    # Big order consumes each byte from its most significant bit. Little
+    # order consumes its least significant bit first and makes the first bit
+    # read the least significant bit of the returned integer.
+    def read_bits(nbits, order = :big)
+      ensure_access
+      check_bits(nbits, order)
+      align_byte if @bit_order != order
+      @bit_order = order
+      result = 0
+      consumed = 0
+      while consumed < nbits
+        @bit_byte = read_bytes(1).getbyte(0) if @bit_used == 0
+        count = nbits - consumed
+        available = 8 - @bit_used
+        count = available if count > available
+        shift = order == :big ? 8 - @bit_used - count : @bit_used
+        piece = (@bit_byte >> shift) & ((1 << count) - 1)
+        if order == :big
+          result = (result << count) + piece
+        else
+          result += piece << consumed
+        end
+        consumed += count
+        @bit_used = (@bit_used + count) % 8
+      end
+      result
+    end
+
+    alias readbits read_bits
+    alias reset_read_bits align_byte
+
+    def read_remaining
+      read(remaining)
+    end
+
+    protected
+
+    def read_bytes(count)
+      check_count(count)
       result = ''.b
       while result.bytesize < count
         chunk = @source.read(count - result.bytesize)
@@ -346,9 +422,7 @@ module BinData
       result
     end
 
-    def read_remaining
-      read(remaining)
-    end
+    public
 
     def eof?
       ensure_access
@@ -366,6 +440,7 @@ module BinData
     def skip(count)
       ensure_access
       check_count(count)
+      align_byte
       left = count
       while left > 0
         chunk = left > 4096 ? 4096 : left
@@ -399,6 +474,7 @@ module BinData
 
     def make_child(length)
       check_child(length)
+      align_byte
       child = self.class.allocate
       child.send(:initialize_cursor, @context, length, @start + @offset, self)
       child.instance_variable_set(:@source, @source)
@@ -420,6 +496,7 @@ module BinData
 
     def bytes
       ensure_access
+      align_byte
       @buffer.byteslice(@start, extent).b
     end
 
@@ -433,6 +510,54 @@ module BinData
       ensure_access
       raise TypeError, 'write expects a String of bytes' unless bytes.is_a?(::String)
       check_count(bytes.bytesize)
+      align_byte
+      write_bytes(bytes)
+    end
+
+    # A newly touched byte is reserved, zero padded and charged immediately.
+    # Later bits in that same byte only fill the reservation, including when
+    # the byte budget or enclosing region has no whole bytes remaining.
+    def write_bits(value, nbits, order = :big)
+      ensure_access
+      check_bits(nbits, order)
+      value = BitCodec.normalize(value, nbits, false, :raise)
+      digits = ''.b
+      ((nbits + 7) / 8).times do
+        digits << (value & 255).chr.b
+        value >>= 8 if value > 0
+      end
+      align_byte if @bit_order != order
+      @bit_order = order
+      if order == :big
+        index = digits.bytesize - 1
+        count = nbits % 8
+        count = 8 if count == 0
+        while index >= 0
+          append_bits(digits.getbyte(index), count, order)
+          count = 8
+          index -= 1
+        end
+      else
+        index = 0
+        left = nbits
+        while left > 0
+          count = left > 8 ? 8 : left
+          append_bits(digits.getbyte(index), count, order)
+          left -= count
+          index += 1
+        end
+      end
+      nbits
+    end
+
+    alias writebits write_bits
+    alias flushbits align_byte
+    alias flush align_byte
+
+    protected
+
+    def write_bytes(bytes)
+      check_count(bytes.bytesize)
       @context.consume_bytes(bytes.bytesize)
       at = @start + @offset
       if at == @buffer.bytesize
@@ -443,6 +568,32 @@ module BinData
       move_to(@offset + bytes.bytesize)
       bytes.bytesize
     end
+
+    def append_bits(value, count, order)
+      while count > 0
+        fresh = @bit_used == 0
+        @bit_byte = 0 if fresh
+        take = 8 - @bit_used
+        take = count if take > count
+        if order == :big
+          piece = (value >> (count - take)) & ((1 << take) - 1)
+          @bit_byte += piece << (8 - @bit_used - take)
+        else
+          piece = value & ((1 << take) - 1)
+          @bit_byte += piece << @bit_used
+          value >>= take
+        end
+        if fresh
+          write_bytes(@bit_byte.chr.b)
+        else
+          @buffer[@start + @offset - 1, 1] = @bit_byte.chr.b
+        end
+        @bit_used = (@bit_used + take) % 8
+        count -= take
+      end
+    end
+
+    public
 
     def seekable?
       true
@@ -478,6 +629,7 @@ module BinData
 
     def make_child(length)
       check_child(length)
+      align_byte
       child = self.class.allocate
       child.send(:initialize_cursor, @context, length, @start + @offset, self)
       child.instance_variable_set(:@buffer, @buffer)

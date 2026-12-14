@@ -1,13 +1,42 @@
 # Immutable type descriptors shared by record fields, arrays and scalar values.
 module BinData
   @types = {}
+  @descriptor_builders = {}
+  @type_matchers = []
+  BUILTIN_TYPES = [:integer, :uint, :int, :string, :stringz, :array, :record, :rest, :buffer, :count_bytes_remaining].freeze
+
+  def self.register_descriptor(name, &builder)
+    raise SchemaError, 'descriptor registration requires a Symbol and block' unless name.is_a?(Symbol) && builder
+    if @types[name] || @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
+      raise SchemaError, "type #{name} is already registered"
+    end
+    @descriptor_builders[name] = builder
+  end
+
+  def self.register_type_matcher(&matcher)
+    raise SchemaError, 'type matcher requires a block' unless matcher
+    @type_matchers << matcher
+  end
+
+  def self.known_type?(name)
+    return true if @types[name] || @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
+    @type_matchers.each do |matcher|
+      begin
+        return true if matcher.call(name, {}, {}, 0)
+      rescue SchemaError
+        # A recognized dynamic name can require additional parameters.
+        return true
+      end
+    end
+    false
+  end
 
   def self.register(name, klass)
     valid_class = klass.is_a?(Class) && (klass < Record || (const_defined?(:Scalar) && klass < Scalar))
     unless name.is_a?(Symbol) && valid_class
       raise SchemaError, 'register expects a Symbol and a Record or Scalar subclass'
     end
-    if Record::INTEGER_TYPES[name] || [:integer, :uint, :int, :string, :stringz, :array, :record, :rest, :buffer, :count_bytes_remaining].include?(name)
+    if !@types[name] && known_type?(name)
       raise SchemaError, "type #{name} is built in"
     end
     if @types[name] && @types[name] != klass
@@ -35,7 +64,9 @@ module BinData
       return spec
     end
     if spec.is_a?(Class)
-      if spec < Record
+      if spec.respond_to?(:descriptor)
+        return spec.descriptor(options, defaults)
+      elsif spec < Record
         return RecordType.new(options.merge(:type => spec), defaults)
       elsif const_defined?(:Scalar) && spec < Scalar
         return spec.descriptor(options, defaults)
@@ -45,6 +76,12 @@ module BinData
     raise SchemaError, 'type must be a Symbol, class, descriptor, or [type, options]' unless spec.is_a?(Symbol)
     registered = lookup(spec)
     return type(registered, options, defaults, depth + 1) if registered
+    builder = @descriptor_builders[spec]
+    return builder.call(options, defaults, depth) if builder
+    @type_matchers.each do |matcher|
+      descriptor = matcher.call(spec, options, defaults, depth)
+      return descriptor if descriptor
+    end
     integer = Record::INTEGER_TYPES[spec]
     return IntegerType.new(options, defaults, integer) if integer
     case spec
@@ -74,12 +111,15 @@ module BinData
       @kind = kind
       @bits, @signed, @endian, @type = nil, false, nil, nil
       raise SchemaError, 'type options must be a Hash' unless options.is_a?(::Hash)
-      common = [:initial_value, :value, :assert]
+      common = [:initial_value, :value, :assert, :onlyif, :hide]
       options.each_key do |key|
         raise SchemaError, "unsupported #{kind} option #{key}" unless (allowed + common).include?(key)
       end
       if options.key?(:initial_value) && options.key?(:value)
         raise SchemaError, 'initial_value and value are mutually exclusive'
+      end
+      if options.key?(:hide) && options[:hide] != true && options[:hide] != false
+        raise SchemaError, 'field hide must be true or false'
       end
       if [:record, :array, :buffer].include?(kind) && options.key?(:value)
         raise SchemaError, 'value is supported only on scalar fields'
@@ -93,14 +133,19 @@ module BinData
     end
 
     def validate_references(seen, names)
-      [:length, :read_length, :initial_length, :max_length].each do |key|
+      [:length, :read_length, :initial_length, :max_length, :bits, :nbits].each do |key|
         next unless @options.key?(key)
         expression = @options[key]
         if expression.is_a?(Symbol)
-          raise SchemaError, "#{key} must refer to an earlier field" unless seen[expression]
+          if names.include?(expression) && !seen[expression]
+            raise SchemaError, "#{key} must refer to an earlier field"
+          end
         elsif !expression.is_a?(Proc) && !(expression.is_a?(::Integer) && expression >= 0)
           raise SchemaError, "#{key} must be a nonnegative Integer, field Symbol, or Proc"
         end
+      end
+      if @options[:onlyif].is_a?(Symbol) && names.include?(@options[:onlyif]) && !seen[@options[:onlyif]]
+        raise SchemaError, 'onlyif must refer to an earlier field'
       end
       @type.validate_references(seen, names) if @type.is_a?(Type)
     end
@@ -113,8 +158,24 @@ module BinData
       count
     end
 
+    def validate_owner_references(owner)
+      [:length, :read_length, :initial_length, :max_length, :bits, :nbits].each do |key|
+        expression = @options[key]
+        if expression.is_a?(Symbol) && !owner.__can_resolve_parameter_name?(expression)
+          raise SchemaError, "unknown #{key} parameter or field #{expression}"
+        end
+      end
+      @type.validate_owner_references(owner) if @type.is_a?(Type)
+    end
+
     def normalize_cached(value, owner, context = nil)
       value
+    end
+
+    def expose(value, owner); value; end
+    def assign(current, value, owner); normalize(value, owner); end
+    def included?(owner)
+      !@options.key?(:onlyif) || !!owner.evaluate_parameter(@options[:onlyif])
     end
 
     def computed?
@@ -148,6 +209,7 @@ module BinData
     end
 
     def check_value(owner, value, error_class)
+      value = expose(value, owner)
       if @options.key?(:assert)
         expected = @options[:assert]
         comparison = if value.is_a?(::Array) || value.is_a?(::Hash)
@@ -274,25 +336,35 @@ module BinData
 
   class RecordType < Type
     def initialize(options, defaults)
-      super(:record, options, [:type])
-      @type = @options[:type]
-      raise SchemaError, 'record requires a Record subclass' unless @type.is_a?(Class) && @type < Record
+      klass = options[:type]
+      raise SchemaError, 'record requires a Record subclass' unless klass.is_a?(Class) && klass < Record
+      super(:record, options, [:type] + klass.parameter_names)
+      @type = klass
+      @parameters = {}
+      @type.parameter_names.each { |name| @parameters[name] = @options[name] if @options.key?(name) }
+      @type.prepare_parameters(@parameters)
+      @parameters.freeze
       finish
     end
 
     def default_value(owner, context = nil)
-      (context || owner.type_context).record { @type.new }
+      (context || owner.type_context).record { new_value(owner) }
     end
 
     def normalize(value, owner)
-      return value if value.is_a?(@type)
+      return value.__bind(owner) if value.is_a?(@type)
       raise TypeError, 'record requires its declared class or a Hash' unless value.is_a?(::Hash)
-      @type.new(value)
+      new_value(owner).assign(value)
     end
 
     def normalize_cached(value, owner, context = nil); normalize(value, owner); end
 
-    def read(owner, reader, context); @type.new.decode_record(reader, context); end
+    def new_value(owner)
+      result = @type.parameter_names.empty? ? @type.new : @type.new({}, @parameters)
+      result.__bind(owner)
+    end
+
+    def read(owner, reader, context); new_value(owner).decode_record(reader, context); end
     def write(owner, value, writer, context); normalize(value, owner).encode_record(writer, context); end
   end
 
@@ -318,7 +390,7 @@ module BinData
         count = length(owner, :initial_length)
         context.array(count)
         result = []
-        count.times { result << @type.default(owner, context) }
+        count.times { |index| result << @type.default(owner.element_scope(index), context) }
         result
       end
     end
@@ -327,7 +399,9 @@ module BinData
       raise TypeError, 'array requires an Array' unless value.is_a?(::Array)
       context = owner.active_type_context
       context.check_array(value.length) if context
-      value.map { |item| @type.normalize(item, owner) }
+      result = []
+      value.each_with_index { |item, index| result << @type.normalize(item, owner.element_scope(index)) }
+      result
     end
 
     def normalize_cached(value, owner, context = nil)
@@ -349,7 +423,7 @@ module BinData
 
     def normalize_items(value, owner, context)
       value.each_with_index do |item, index|
-        normalized = @type.normalize_cached(item, owner, context)
+        normalized = @type.normalize_cached(item, owner.element_scope(index), context)
         if value.frozen?
           # Older mruby numeric identity can truncate a bigint when comparing
           # it with a native Integer. Compare exact decimal values in this
@@ -371,7 +445,7 @@ module BinData
         count = length(owner, :initial_length)
         context.array(count)
         result = []
-        count.times { result << @type.read_checked(owner, reader, context) }
+        count.times { |index| result << @type.read_checked(owner.element_scope(index), reader, context) }
         result
       end
     end
@@ -382,7 +456,7 @@ module BinData
         count = length(owner, :initial_length, EncodeError)
         raise EncodeError, 'array count mismatch' unless Codec.values_equal?(value.length, count)
         context.array(count)
-        value.each { |item| @type.write_checked(owner, item, writer, context) }
+        value.each_with_index { |item, index| @type.write_checked(owner.element_scope(index), item, writer, context) }
       end
     end
   end
@@ -440,6 +514,8 @@ module BinData
     end
     def normalize(value, owner); @type.normalize(value, owner); end
     def normalize_cached(value, owner, context = nil); @type.normalize_cached(value, owner, context); end
+    def expose(value, owner); @type.expose(value, owner); end
+    def assign(current, value, owner); @type.assign(current, value, owner); end
     def computed?; @type.computed?; end
     def computed_value(owner); @type.computed_value(owner); end
 
