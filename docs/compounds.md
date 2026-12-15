@@ -245,8 +245,9 @@ Unknown alternatives cannot trigger arbitrary type lookup, and cached
 selection counts are limited by the active `max_array_length` setting.
 Recursive data-driven schemas stop at the descriptor nesting limit.
 
-This implementation covers fixed inline structs and tagged choices. Upstream
-`endian :big_and_little` class generation, namespace/prefix lookup, field-offset
-objects and automatic byte-alignment declarations remain separate work.
-Define explicit `be`/`le` fields or separate Record classes when both wire
-representations are required today.
+This implementation includes inline structs, tagged choices, generated
+`endian :big_and_little` variants and namespace/prefix lookup. See
+[registry and endian variants](registry_and_parameters.md) for construction
+and inheritance rules. [Layout](layout.md) provides automatic field alignment
+and record-level offset queries; ordinary scalar fields still return Ruby
+values rather than upstream typed field objects.

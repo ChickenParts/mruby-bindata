@@ -139,7 +139,7 @@ module BinData
         raise SchemaError, 'bit order conflicts with the explicit type'
       end
       begin
-        BitCodec.validate_width(@bits) unless @bits.is_a?(Symbol) || @bits.is_a?(Proc)
+        BitCodec.validate_width(@bits) unless @bits.is_a?(Symbol) || Expressions.callable?(@bits)
         Codec.validate_integer_sign(@signed)
         BitCodec.validate_order(@bit_order)
         Codec.validate_overflow(@overflow)

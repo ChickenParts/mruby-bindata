@@ -21,6 +21,9 @@ module BinData
       @seeks = 0
       @depth = 0
       @elements = 0
+      @transform_counts = { :encoded => 0, :decoded => 0, :work => 0 }
+      @deferred_tasks = 0
+      @scan_bytes = 0
     end
 
     def check_bytes(count)
@@ -41,6 +44,16 @@ module BinData
       maximum = @limits.key?(:max_seeks) ? @limits[:max_seeks] : 65_536
       raise LimitError, 'max_seeks exceeded' if @seeks >= maximum
       @seeks += 1
+    end
+
+    # Deferred passes reserve their outbound and restoration seeks together,
+    # so exhausting the work budget cannot strand the sequential cursor.
+    def reserve_seeks(count)
+      unless count.is_a?(::Integer) && count >= 0
+        raise ArgumentError, 'seek reservation must be a nonnegative Integer'
+      end
+      raise LimitError, 'max_seeks exceeded' if count > @limits[:max_seeks] - @seeks
+      @seeks += count
     end
 
     def check_array(count)
@@ -64,6 +77,62 @@ module BinData
     def remaining_depth
       @limits[:max_depth] - @depth
     end
+
+    def check_transform(kind, count)
+      unless @transform_counts.key?(kind) && count.is_a?(::Integer) && count >= 0
+        raise ArgumentError, 'invalid transform counter or count'
+      end
+      key = kind == :work ? :max_transform_work : (kind == :encoded ? :max_transform_encoded_bytes : :max_transform_decoded_bytes)
+      raise LimitError, "#{key} exceeded" if count > @limits[key] - @transform_counts[kind]
+    end
+
+    def consume_transform(kind, count)
+      check_transform(kind, count)
+      @transform_counts[kind] += count
+    end
+
+    def transform_count(kind)
+      raise ArgumentError, 'invalid transform counter' unless @transform_counts.key?(kind)
+      @transform_counts[kind]
+    end
+
+    def deferred_task
+      raise LimitError, 'max_deferred_tasks exceeded' if @deferred_tasks >= @limits[:max_deferred_tasks]
+      @deferred_tasks += 1
+    end
+
+    def with_deferred_depth(captured)
+      unless captured.is_a?(::Integer) && captured >= 0
+        raise ArgumentError, 'captured depth must be a nonnegative Integer'
+      end
+      @deferred_nesting ||= 0
+      if captured > @limits[:max_depth] || @deferred_nesting >= @limits[:max_depth]
+        raise LimitError, 'max_depth exceeded during delayed I/O'
+      end
+      previous = @depth
+      @depth = captured if captured > @depth
+      @deferred_nesting += 1
+      begin
+        yield
+      ensure
+        @depth = previous
+        @deferred_nesting -= 1
+      end
+    end
+
+    def scan_byte
+      raise LimitError, 'max_scan_bytes exceeded' if @scan_bytes >= @limits[:max_scan_bytes]
+      @scan_bytes += 1
+    end
+
+    def check_output_extent(extent)
+      unless extent.is_a?(::Integer) && extent >= 0
+        raise EncodeError, 'output extent must be a nonnegative Integer'
+      end
+      raise LimitError, 'max_output_extent exceeded' if extent > output_extent_limit
+    end
+
+    def output_extent_limit; @limits[:max_output_extent]; end
 
     def record
       raise LimitError, 'max_depth exceeded' if @depth >= @limits[:max_depth]
@@ -203,6 +272,7 @@ module BinData
       child = make_child(length)
       begin
         result = yield child
+        DeferredIO.finish_region(child)
         child.finish(options)
         result
       ensure
@@ -345,6 +415,7 @@ module BinData
       end
 
       def read(count)
+        raise CursorError, 'input cursor restoration failed; create a new cursor' if @invalid_position
         if @string
           if count > @source.bytesize - @position
             @observed_eof = @position
@@ -368,10 +439,13 @@ module BinData
       end
 
       def seek(position)
+        raise CursorError, 'input cursor restoration failed; create a new cursor' if @invalid_position
         unless @string
           check_position
           begin
             @source.seek(@origin + position, 0)
+          rescue BinData::Error => error
+            raise error
           rescue StandardError
             @seekable = false
             raise CapabilityError, 'underlying stream rejected seek'
@@ -567,13 +641,14 @@ module BinData
     end
   end
 
-  # Output remains buffered: Record#write supplies blocking partial-write loops.
-  # Overwrites are allowed only within initialized bytes; sparse output is not.
+  # Buffered output supports bounded backpatching. StreamWriter uses the same
+  # cursor contract with a caller-owned sink and one pending packed byte.
   class Writer < ByteCursor
     def initialize(context, options = {})
       raise TypeError, 'cursor requires a BinData::Context' unless context.is_a?(Context)
       length = validate_options(options)
       context.check_bytes(length) unless length.nil?
+      context.check_output_extent(length) unless length.nil?
       @buffer = ''.b
       initialize_cursor(context, length)
     end
@@ -641,6 +716,11 @@ module BinData
     alias flush align_byte
 
     protected
+
+    def check_count(count)
+      super
+      @context.check_output_extent(@start + @offset + count)
+    end
 
     def write_bytes(bytes)
       check_count(bytes.bytesize)

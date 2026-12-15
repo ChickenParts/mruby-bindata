@@ -7,15 +7,19 @@ all of upstream BinData's classes or arbitrary existing schemas.
 ## Supported schema vocabulary
 
 * `BinData::Record` subclasses and inherited fields.
-* `endian :little` or `:big`; multi-byte integers require an explicit order.
+* `endian :little`, `:big`, or generated `:big_and_little` variants; multi-byte
+  integers require an explicit order.
 * Named signed/unsigned integer fields for every byte width from 8 to 128 bits,
   with `le` / `be` suffixes or a per-field `endian:` option. Generic `integer`
   fields support byte-aligned widths through 65,536 bits.
 * `overflow :raise/:wrap/:saturate` defaults and per-integer overrides.
 * Fixed/dynamic signed and unsigned bitfields, explicit bit order, and shared
   packing across compound boundaries; standalone bit values.
-* Standalone integer, String, Stringz, Array, and Uint8Array values; custom
-  `Primitive` get/set conversions and `BasePrimitive` default/read/write hooks.
+* Standalone integer, String, Stringz, Array, Uint8Array, Buffer, Rest,
+  CountBytesRemaining, Section and DelayedIO values; custom `Primitive` get/set
+  conversions and `BasePrimitive` default/read/write/size hooks.
+* Shared and per-instance lifecycle hooks, prototype `new`, clear/value helpers,
+  `to_hex`, `pretty_print`, and custom `do_num_bytes` sizing.
 * `string` with exactly one of `length:` and `read_length:`.
 * `stringz`, optionally bounded with `max_length:` (including its terminator).
 * `record :field, type: SomeRecord` and explicitly registered type names.
@@ -26,18 +30,26 @@ all of upstream BinData's classes or arbitrary existing schemas.
   and bounded collection mutations.
 * `buffer` with explicit type/length and exact consumption; `rest` and
   `count_bytes_remaining` within known bounds.
-* Reusable `BinData.type` descriptors and explicit Record/Scalar registration.
-* Mandatory/optional/default parameters, inheritance, parent scopes and array indices.
+* Reusable `BinData.type` descriptors, prototype types, automatic underscored
+  names, explicit registration, namespaces and prefix lookup.
+* Mandatory/optional/default and mutually exclusive parameters, inheritance,
+  parent scopes, array indices, and Proc/Method/UnboundMethod expressions.
 * Inline and standalone Struct, nested declaration blocks, and unnamed fields.
 * Choice selection/default branches, branch caching and `copy_on_change`.
 * Conditional `onlyif:`, hidden fields, and zero-wire Virtual values.
 * Skip by length or forward offset, relative byte alignment, per-field
   `byte_align`, explicit bit alignment, configurable padding and verification.
 * Record/field byte and bit offsets from actual traversal, plus `measure_layout!`.
+* Bounded delayed reads/writes, explicit passes, `auto_call_delayed_io`, and
+  `Skip until_valid` or literal-pattern scanning.
+* Direct blocking output with short writes, packed bits, regions and seeks.
+* Section factories and the `IO::Transform` lifecycle, including identity/XOR,
+  nested sections, encoded sizes, and independent transform budgets.
 * `initial_value:` on fields; `value:` on scalar fields; `assert:` on fields.
 
 Lengths may be nonnegative integers, symbols referring to earlier fields, or
-Ruby procs evaluated with the containing object as `self`. Declared parameters
+Ruby procs evaluated with the containing object as `self`. Bound methods retain
+their receiver; unbound methods bind to the nearest compatible scope. Declared parameters
 and helper methods also participate in resolution; custom class defaults use
 the custom object's scope. See [parameters](parameters.md). Length procs must only reference
 fields available at that point during decoding. A forward reference during
@@ -69,7 +81,7 @@ Unsupported options fail at declaration time.
 | Scalar getters | Ordinary Integer/String values | Typed field objects with delegated value methods |
 | Integer overflow | Strict `:raise` default; explicit `:wrap` and `:saturate` | Primitive integer assignment clamps to its range |
 | Lazy/computed integers | Getter, snapshot, and encoded value use one normalized value | Lazy/computed snapshots can remain raw while encoding clamps |
-| Standalone nil/false input | Rejected for integer values | Constructor skips assignment and uses the default |
+| Standalone nil/false input | Constructor nil uses the default; false integer input and explicit `assign(nil)` are rejected | Constructor skips assignment for both nil and false |
 | Computed assignment | Rejected as read-only | Assignment is ignored |
 | Fixed strings | Exact declared byte count required for writes | Fixed strings can pad or truncate |
 | `read_length` strings | Exact declared byte count required for writes too | The parameter primarily controls reading |
@@ -83,14 +95,16 @@ Unsupported options fail at declaration time.
 | Compact byte fields | Mutable `ByteArrayValue` proxy backed by a binary String; detached Array snapshots | Uint8Array stores and delegates to an ordinary Ruby Array |
 | Fixed byte-array defaults | `initial_length` produces that many zero bytes | Uint8Array's unassigned default is empty |
 | Unknown options | Rejected unless declared by the custom type | Upstream also permits undeclared application parameters |
-| Nested type names | `record ... type:` or explicit `BinData.register` | Upstream automatically registers underscored class names |
+| Type name collisions | Automatic normalized names; conflicting registrations and ambiguous prefix matches fail | Re-registration may warn and replace an existing entry |
 | Strict message read | `read_exact(String)` rejects trailing bytes | Ordinary `.read` permits remaining bytes |
 | Buffers | Strict bounds; exact consumption by default; optional padding must exist | Buffer can truncate oversized writes or accept missing unused padding |
 | Bit widths | Bounded to 1–65,536; signed one-bit values are supported | Generated signed bit classes require at least two bits |
 | Mixed bit-order size | `num_bytes` follows actual emitted bytes | Pinned upstream can undercount when bit order changes mid-record |
 | Input padding | Consumed under byte budgets and required to exist physically; optional byte verification | A seekable Skip path can advance beyond physically available input |
 | Field positions | Query the record's `field_offset`/`field_bit_offset`; refresh with `measure_layout!` | Typed field objects provide their own offset/introspection APIs |
-| Resource limits | Shared per-operation limits on bytes, elements, depth, and seeks | Not an API-compatible copy of upstream resource behavior |
+| Delayed passes | Captured region bounds; explicit passes restore sequential position; an operation advances to its furthest completed payload | Upstream delayed passes seek the shared stream directly |
+| Sections | Exact encoded/decoded bounds and cumulative work limits; length-changing reads require an encoded bound | Upstream providers determine more of the stream/size behavior |
+| Resource limits | Shared byte/element/depth/seek limits plus extent, deferred task, scan and transform limits | Not an API-compatible copy of upstream resource behavior |
 
 `snapshot` returns hashes, arrays, and detached strings; nested records are
 recursively converted. Named getters return live values, so `record.data << ...`
@@ -108,7 +122,8 @@ provides typed collection operations while exposing its live array through
 `value`; `to_ary`/`to_a` make a shallow copy and `snapshot` recursively detaches
 values. Compact byte fields and `BinData::Uint8Array#value` return
 `ByteArrayValue`; its Array and String exports are detached. Slice assignment
-and count arguments to `pop`/`shift` are not implemented. See
+and count arguments to `pop`/`shift` normalize values, preserve retained child
+state, and enforce collection limits. See
 [array modes](arrays.md) and [standalone arrays](array-values.md).
 
 `initial_length` and `read_until` are mutually exclusive. Omitting both reads
@@ -126,13 +141,19 @@ containing record's byte origin; absolute positions use the root cursor's
 origin, rather than a file-global address. Stored field positions describe the
 last successful traversal; serialize or call `measure_layout!` after in-place
 mutations to refresh them. See [layout](layout.md) for bit-origin rules and
-unavailable-field behavior. Delayed I/O and `Skip until_valid` remain separate
-work.
+unavailable-field behavior. [Delayed I/O](delayed-io.md) and
+[bounded scans](scanning.md) extend these cursor rules to offset tables and
+pattern-driven layouts.
 
 The same `read`/`read_exact`/`write` semantics apply to class or instance reading
 where available. `read` and `write` return the record, `to_binary_s` returns a
-binary String, and `num_bytes` returns the encoded size. `num_bytes` currently
-encodes into a temporary bounded buffer; it is not an allocation-free size pass.
+binary String, and `num_bytes` returns the encoded size unless a custom
+`do_num_bytes` hook supplies it. Default sizing uses a temporary bounded buffer;
+hooks must return a finite nonnegative numeric size, rounded up to whole bytes.
+Record and Scalar read/write callbacks receive the staged receiver. Section
+field proxies perform their operations through a temporary standalone Section
+and pass that Section to their callbacks. Failed reads restore
+the previous library-owned value and layout state, including callback failures.
 
 ## Integers and mruby builds
 
@@ -189,17 +210,13 @@ spin on `EAGAIN`, manage socket readiness, or own transport buffering.
 
 ## Remaining feature work
 
-IEEE floating-point fields, `big_and_little` class generation, automatic
-type naming/namespaces, delayed I/O and transform sections remain unimplemented.
-Array modes and standalone collections are implemented, with slice assignment
-and count-taking `pop`/`shift` still outside the collection API. Layout issue
-#9's feature scope is implemented; `Skip until_valid` belongs to the delayed
-and random-access work in #11.
-Standalone values and custom primitives cover a subset of upstream's typed
-object API; prototype cloning, plugin machinery and custom size overrides are
-not claimed. Bounded byte/bit cursors and buffers are implemented; direct
-seekable output, standalone Buffer/Rest/CountBytesRemaining wrappers, and the
-complete upstream advanced I/O DSL remain open.
+The P0 feature scope is implemented with the bounded contracts documented here.
+IEEE floating-point fields, additional string/assertion options, complete
+reflection and trace APIs, and optional compression providers remain tracked
+separately. Upstream's internal plugin/argument-processor framework is replaced
+by immutable descriptors and explicit hooks; it is not an extension ABI.
+Ordinary scalar record getters still return Ruby values, so APIs that depend on
+every field being an upstream Base object require adaptation.
 There is no `Marshal`-style object graph
 serializer, C record generator, RPC dispatcher, or implicit serialization of
 pointers. Passing unrecognized DSL operations raises an error.
@@ -207,10 +224,11 @@ pointers. Passing unrecognized DSL operations raises an error.
 ## Evidence and upstream references
 
 The shared behavioral suite runs on both VMs. The separate-process differential
-runner compares 333 cases of encoded bytes, decoded snapshots, assigned
+runner compares 397 cases of encoded bytes, decoded snapshots, assigned
 snapshots and sizes against upstream BinData 3.0.1 and independently authored
 byte fixtures. These include array read modes, compact byte collections, and
-padding/alignment layouts. It tests the common subset; strict differences are
+padding/alignment layouts, registry/endian variants, lifecycle hooks, delayed
+passes and transforms. It tests the common subset; strict differences are
 tested as local rejection cases.
 
 Relevant upstream implementation references:
@@ -229,4 +247,5 @@ The [source inventory](upstream-inventory.md) maps remaining surfaces to trackin
 issues. See [types](types.md), [parameters](parameters.md),
 [bitfields](bitfields.md), [compounds](compounds.md), [custom primitives](primitives.md),
 [arrays](arrays.md), [array values](array-values.md), [layout](layout.md), and
-[bounded I/O](io.md) for supported API details.
+[bounded I/O](io.md), [registry and parameters](registry_and_parameters.md),
+[delayed I/O](delayed-io.md), and [sections](sections.md) for supported API details.

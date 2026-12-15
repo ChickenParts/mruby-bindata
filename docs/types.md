@@ -11,8 +11,9 @@ Descriptor metadata and nested descriptors are frozen. Initial-value objects
 are copied when materialized; user-provided procs remain trusted Ruby code.
 Records and scalar objects own their materialized values.
 The descriptor contract separates normalization, default construction, reading,
-and writing; this is a foundation for further types, not a claim to implement
-upstream `Primitive` or `BasePrimitive` hooks yet.
+and writing. `Primitive` and `BasePrimitive` expose the documented custom codec
+and lifecycle hooks on this foundation; see [primitives](primitives.md) and
+[value lifecycle](value-lifecycle.md).
 
 ## Integer vocabulary
 
@@ -137,11 +138,12 @@ Computed scalar types inside a buffer retain read-only getter behavior.
 Assertions and computed-value checks inside arrays or buffers run after the
 containing record has finished decoding, so later fields are available.
 
-`BinData.register(:name, Klass)` accepts Record and Scalar subclasses. Repeating
-the identical registration is harmless; replacing a different type or a built-in
-name raises `SchemaError`. Registration remains explicit. Automatic namespace
-lookup remains unfinished; inherited custom parameter declarations and their
-evaluation rules are described in [parameters](parameters.md).
+`BinData.register(:name, Klass)` accepts Record/Scalar subclasses and configured
+prototypes. Repeating the identical registration is harmless; replacing a
+different type or a built-in name raises `SchemaError`. Named classes also
+register automatically under underscored names. Namespace/prefix lookup,
+collision rules, inherited declarations and callable parameter scopes are
+described in [registry and parameters](registry_and_parameters.md).
 
 See [compatibility](compatibility.md), [bounded I/O](io.md), and the
 [pinned upstream inventory](upstream-inventory.md) for the remaining gaps.

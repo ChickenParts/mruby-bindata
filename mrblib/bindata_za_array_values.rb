@@ -1,5 +1,53 @@
 # Standalone arrays share record descriptors; byte arrays keep compact storage.
 module BinData
+  # Normalize slice coordinates before allocating replacement storage. Explicit
+  # writes can grow a collection; negative or noninteger sizes never wrap.
+  module CollectionSlice
+    def self.span(first, count, length, range = false)
+      unless first.is_a?(::Integer)
+        raise TypeError, 'array index must be an Integer'
+      end
+      first += length if first < 0
+      if first < 0
+        raise(range ? RangeError : IndexError, 'array index is before its beginning')
+      end
+      unless count.is_a?(::Integer) && count >= 0
+        raise ArgumentError, 'slice length must be a nonnegative Integer'
+      end
+      available = first < length ? length - first : 0
+      count = available if count > available
+      [first, count]
+    end
+
+    def self.range_span(range, length)
+      first = range.begin.nil? ? 0 : range.begin
+      last = range.end
+      unless first.is_a?(::Integer) && (last.nil? || last.is_a?(::Integer))
+        raise TypeError, 'array range endpoints must be Integers'
+      end
+      first += length if first < 0
+      raise RangeError, 'array range is before its beginning' if first < 0
+      ending = if last.nil?
+        length
+      else
+        last += length if last < 0
+        last + (range.exclude_end? ? 0 : 1)
+      end
+      count = ending > first ? ending - first : 0
+      span(first, count, length, true)
+    end
+
+    def self.removal_count(args, length)
+      raise ArgumentError, 'expected zero or one count' if args.length > 1
+      return nil if args.empty?
+      count = args[0]
+      unless count.is_a?(::Integer) && count >= 0
+        raise ArgumentError, 'removal count must be a nonnegative Integer'
+      end
+      count > length ? length : count
+    end
+  end
+
   class Array < Scalar
     include ::Enumerable
     type_spec :array
@@ -47,7 +95,16 @@ module BinData
       nil
     end
 
-    def []=(position, item)
+    def []=(*args)
+      if args.length == 3
+        position, count = CollectionSlice.span(args[0], args[1], length)
+        return replace_slice(position, count, args[2])
+      elsif args.length == 2 && args[0].is_a?(::Range)
+        position, count = CollectionSlice.range_span(args[0], length)
+        return replace_slice(position, count, args[1])
+      end
+      raise ArgumentError, 'expected an index or slice and a value' unless args.length == 2
+      position, item = args
       raise TypeError, 'array index must be an Integer' unless position.is_a?(::Integer)
       old_length = length
       position += old_length if position < 0
@@ -118,14 +175,18 @@ module BinData
       end
     end
 
-    def pop
+    def pop(*args)
+      count = CollectionSlice.removal_count(args, length)
+      return remove_slice(length - (count || 1), count) unless count.nil?
       return nil if empty?
       result = nil
       mutate_array(length - 1) { |items, context| result = items.pop }
       result
     end
 
-    def shift
+    def shift(*args)
+      count = CollectionSlice.removal_count(args, length)
+      return remove_slice(0, count) unless count.nil?
       return nil if empty?
       result = nil
       mutate_array(length - 1) { |items, context| result = items.shift }
@@ -143,6 +204,36 @@ module BinData
 
     private
 
+    def replace_slice(position, count, replacement)
+      incoming = replacement.is_a?(Array) ? replacement.value : replacement
+      incoming = [incoming] unless incoming.is_a?(::Array)
+      old_length = length
+      base = position > old_length ? position : old_length - count
+      mutate_array(base + incoming.length) do |items, context|
+        normalized = []
+        incoming.each_with_index do |item, offset|
+          copy = copy_type_default(item, context)
+          normalized << element_type.assign(nil, copy, element_scope(position + offset))
+        end
+        append_defaults(items, position, context)
+        tail = items[(position + count), items.length - position - count] || []
+        result = items[0, position] + normalized + tail
+        items.replace(result)
+      end
+      replacement
+    end
+
+    def remove_slice(position, count)
+      return [] if count == 0
+      result = nil
+      mutate_array(length - count) do |items, context|
+        context.array(count)
+        result = items[position, count]
+        items.replace(items[0, position] + (items[position + count, items.length - position - count] || []))
+      end
+      result
+    end
+
     def element_type
       descriptor = @descriptor
       descriptor = descriptor.type while descriptor.is_a?(ParameterizedType)
@@ -159,7 +250,9 @@ module BinData
       raise ArgumentError, 'computed values are read-only' if @descriptor.computed?
       context = default_copy_context
       context.check_array(count)
-      items = value.dup
+      current = value
+      context.check_array(current.length)
+      items = current.dup
       with_scalar_context(context) do
         context.record do
           context.array(count)
@@ -168,7 +261,14 @@ module BinData
       end
       # Rebind shifted children without normalizing their snapshots: a Choice
       # must retain its independently cached alternatives after insertion.
-      @descriptor.normalize_cached(items, self, default_copy_context)
+      begin
+        @descriptor.normalize_cached(items, self, default_copy_context)
+      rescue StandardError => error
+        # A later nested validation can fail after earlier retained children
+        # were rebound. Restore their original indices before exposing failure.
+        @descriptor.normalize_cached(current, self, default_copy_context)
+        raise error
+      end
       @value = items
       @assigned = @materialized = true
       self
@@ -251,7 +351,16 @@ module BinData
     end
     alias find_index index
 
-    def []=(position, item)
+    def []=(*args)
+      if args.length == 3
+        position, count = CollectionSlice.span(args[0], args[1], length)
+        return replace_slice(position, count, args[2])
+      elsif args.length == 2 && args[0].is_a?(::Range)
+        position, count = CollectionSlice.range_span(args[0], length)
+        return replace_slice(position, count, args[1])
+      end
+      raise ArgumentError, 'expected an index or slice and a value' unless args.length == 2
+      position, item = args
       raise TypeError, 'array index must be an Integer' unless position.is_a?(::Integer)
       position += length if position < 0
       raise IndexError, 'array index is before its beginning' if position < 0
@@ -312,14 +421,18 @@ module BinData
     end
     alias assign replace
 
-    def pop
+    def pop(*args)
+      count = CollectionSlice.removal_count(args, length)
+      return remove_slice(length - count, count) unless count.nil?
       return nil if empty?
       result = self[-1]
       @bytes = @bytes.byteslice(0, length - 1).freeze
       result
     end
 
-    def shift
+    def shift(*args)
+      count = CollectionSlice.removal_count(args, length)
+      return remove_slice(0, count) unless count.nil?
       return nil if empty?
       result = self[0]
       @bytes = @bytes.byteslice(1, length - 1).freeze
@@ -363,6 +476,29 @@ module BinData
     end
 
     private
+
+    def replace_slice(position, count, replacement)
+      base = position > length ? position : length - count
+      incoming = replacement
+      unless incoming.is_a?(::Array) || incoming.is_a?(::String) || incoming.is_a?(ByteArrayValue) ||
+          incoming.is_a?(Array) || incoming.is_a?(Uint8Array)
+        incoming = [incoming]
+      end
+      bytes = converted_bytes(incoming, base)
+      before = @bytes.byteslice(0, position) || ''.b
+      before += "\0".b * (position - length) if position > length
+      tail_at = position + count
+      after = tail_at < length ? @bytes.byteslice(tail_at, length - tail_at) : ''.b
+      @bytes = (before + bytes + after).freeze
+      replacement
+    end
+
+    def remove_slice(position, count)
+      return [] if count == 0
+      result = snapshot_bytes(@bytes.byteslice(position, count), copy_context)
+      @bytes = (@bytes.byteslice(0, position) + (@bytes.byteslice(position + count, length - position - count) || ''.b)).freeze
+      result
+    end
 
     def copy_context
       @owner ? @owner.default_copy_context : Context.new({})
@@ -538,9 +674,8 @@ module BinData
     end
     def find_index(*args, &block); value.find_index(*args, &block); end
 
-    def []=(position, item)
-      mutate_bytes(:[]=, position, item)
-      item
+    def []=(*args)
+      mutate_bytes(:[]=, *args)
     end
     def push(*items); mutate_bytes(:push, *items); self; end
     def <<(item); push(item); end
@@ -548,8 +683,8 @@ module BinData
     def concat(items); mutate_bytes(:concat, items); self; end
     def insert(position, *items); mutate_bytes(:insert, position, *items); self; end
     def resize(count); mutate_bytes(:resize, count); self; end
-    def pop; mutate_bytes(:pop); end
-    def shift; mutate_bytes(:shift); end
+    def pop(*args); mutate_bytes(:pop, *args); end
+    def shift(*args); mutate_bytes(:shift, *args); end
     def delete_at(position); mutate_bytes(:delete_at, position); end
 
     private

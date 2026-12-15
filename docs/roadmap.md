@@ -88,28 +88,36 @@ Implemented on the existing parameter and cursor APIs:
 This implements the feature scope of
 [layout issue #9](https://github.com/ChickenParts/mruby-bindata/issues/9) and
 most of [array issue #6](https://github.com/ChickenParts/mruby-bindata/issues/6).
-Array slice assignment and count-taking `pop`/`shift` remain unfinished. The
+The subsequent completion batch adds slice assignment and count removals. The
 batch also advances the standalone, bounded I/O, inspection and differential
 work without claiming their complete upstream APIs. See [array modes](arrays.md),
 [array values](array-values.md), and [layout and field positions](layout.md)
 for the implemented contracts and deliberate compatibility differences.
 
-## Next: upstream feature parity
+## P0 completion: public values and advanced formats
 
-Continue the highest-priority compound and file-format work on the implemented
-parameter, primitive and bit cursor foundations:
+The remaining P0 feature scopes are implemented on the parameter, primitive
+and bit cursor foundations:
 
-| Area | Remaining work |
+| Area | Completed scope |
 | --- | --- |
-| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | Finish the collection surface: slice assignment and count-taking `pop`/`shift`, with the same normalization, cache preservation and allocation limits. Read modes and standalone Array/Uint8Array are implemented. |
-| Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | Upstream `endian :big_and_little` generated variants and their schema behavior. |
-| Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | Direct streaming output and standalone Buffer/Rest/CountBytesRemaining wrapper APIs. Preserve shared limits and explicit completion behavior. |
-| Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | DelayedIO, explicit/automatic delayed reads and writes, and Skip until_valid. |
-| Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | Section factories and the transform lifecycle, followed by optional adapters. |
-| Registry/parameters [#2](https://github.com/ChickenParts/mruby-bindata/issues/2) | Automatic type naming, namespace/prefix search and remaining parameter compatibility rules. |
-| Primitive lifecycle [#5](https://github.com/ChickenParts/mruby-bindata/issues/5) | The complete Base API, prototype/initialization behavior and custom sizing hooks. |
+| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | Slice assignment and count-taking `pop`/`shift`, normalization, retained Choice caches, atomic mutation failures and allocation limits. |
+| Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | `endian :big_and_little` generated Be/Le variants, independent inheritance, mixed explicit fields and constructor dispatch. |
+| Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | Direct blocking stream output, short writes, packed bits, seeks, regions and standalone Buffer/Rest/CountBytesRemaining wrappers. |
+| Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | DelayedIO, explicit/automatic passes, scoped offsets, cycles, overlap policy, shared task/seek/extent budgets and bounded Skip scans. |
+| Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | Section fields/values, transform lifecycle, identity/XOR, nested logical streams, encoded sizes and independent expansion/work bounds. |
+| Registry/parameters [#2](https://github.com/ChickenParts/mruby-bindata/issues/2) | Automatic names, namespace/prefix search, collision/ambiguity errors, mutually exclusive parameters and Method/UnboundMethod evaluation. |
+| Primitive lifecycle [#5](https://github.com/ChickenParts/mruby-bindata/issues/5) | Shared/per-instance initialization, prototype `new`, public Base helpers and validated custom sizing hooks. Floats remain with their codec issue #13. |
 
-These remain P0 work; they do not depend on lower-priority performance features.
+The complete P0 set (#2 through #12) now has implementation, shared VM tests,
+independent byte fixtures and documented compatibility decisions. Internal
+upstream plugin/argument-processor machinery is replaced by the descriptor
+architecture; it is not a promised extension ABI.
+
+Next priorities are floating-point codecs (#13), remaining string/assertion
+options (#14), inspection/tracing (#15), optional compression providers (#16),
+and continued compatibility coverage (#17). Generic identity/XOR transforms
+are included; external codecs remain optional and separately tracked.
 
 See the [feature-parity tracker](https://github.com/ChickenParts/mruby-bindata/issues/1)
 for prioritized type-system, compound-layout, and advanced I/O work. Keep

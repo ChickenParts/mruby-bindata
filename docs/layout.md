@@ -32,11 +32,14 @@ entry.field_offset(:flags)      # 16
 | `resume_byte_alignment` | Finish the current partial byte without adding whole padding bytes. |
 | `uint16le :value, :byte_align => n` | Apply the same relative alignment immediately before an included field. |
 
-`Skip` requires exactly one of `length`, `to_rel_offset`, or `to_abs_offset`.
+`Skip` requires exactly one of `length`, `to_rel_offset`, `to_abs_offset`,
+`until_valid`, or `pattern`. The scanning modes are described in
+[scanning](scanning.md); the length and offset modes use the rules below.
 Lengths and targets must be nonnegative integers. Boundaries must be positive
 integers; boundaries such as 3 or 6 are valid. All accept a literal Integer, a
-Symbol resolved through the parameter context, or a Proc evaluated in that
-context. A Symbol naming a field must name an earlier field. Negative sizes,
+Symbol resolved through the parameter context, or a supported callable using
+the [parameter binding rules](registry_and_parameters.md). A Symbol naming a
+field must name an earlier field. Negative sizes,
 fractional sizes, unknown options, and conflicting targets are errors.
 
 An offset target equal to the current byte position adds no whole bytes. A
@@ -210,8 +213,8 @@ depending on upstream's fractional size arithmetic. Input padding is always
 consumed and verified for physical presence; this is stricter than advancing a
 seekable source beyond its physical end.
 
-`Skip(until_valid:)`, delayed I/O descriptors, arbitrary automatic seeking from
-field declarations, and transformations remain separate backlog work. Those
-unsupported options raise errors. The current absolute and relative positions,
-bounded cursors, and layout directives provide the position and padding
-behavior needed to build those features without weakening byte budgets.
+`Skip(until_valid:)` and literal marker scans use the same bounded cursor and
+padding rules; see [scanning](scanning.md). [Delayed I/O](delayed-io.md) adds
+explicit/automatic offset passes and [sections](sections.md) add transformed
+logical address domains. Their captured bounds and shared budgets also apply
+to backward access and repeated passes.

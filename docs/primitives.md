@@ -80,7 +80,8 @@ parameter raises `BinData::SchemaError`; a parameter's semantic validity remains
 the responsibility of the custom type.
 
 `eval_parameter(:name)` evaluates a declared parameter when it is needed.
-Expressions can be literals, Symbols, or lambdas. Supplied expressions are
+Expressions can be literals, Symbols, Procs, Methods or UnboundMethods; see
+[callable binding rules](registry_and_parameters.md). Supplied expressions are
 evaluated in the containing object when bound; declared defaults are evaluated
 on the custom object. A standalone object evaluates supplied expressions on
 itself. This lets a field pass `scale: :scale` to refer to an earlier field while
@@ -184,7 +185,7 @@ available through the element's evaluation scope.
 
 The standalone API is the same for both custom forms: `new(value, parameters)`,
 `assign`, `value`, `value=`, `snapshot`, `clear`, `clear?`, `read`, `read_exact`,
-`to_binary_s`, `num_bytes`, and `write`. A parameters Hash can be passed by itself
+`to_binary_s`, `to_hex`, `num_bytes`, `write`, and `write_direct`. A parameters Hash can be passed by itself
 when no value is supplied. `initial_value`, computed `value`, and `assert` use
 the library's scalar rules. In particular, a computed value is read-only and a
 decoded computed value must match the expected value. String snapshots are
@@ -225,8 +226,24 @@ the normal reader rules. Nested custom fields, arrays, private wire records, and
 buffer regions use the same operation limits. Reread bytes count again, and
 custom output is checked against the byte budget before it reaches the writer.
 
-`num_bytes` obtains the actual serialized length using the same write path and
-limits as `to_binary_s`. A hook cannot claim a smaller size to evade a limit.
+The default `num_bytes` obtains the actual serialized length using the same
+write path and limits as `to_binary_s`. A custom class can override the
+protected `do_num_bytes` hook when it can compute its size without encoding.
+The result must be finite and nonnegative, is rounded upward to a whole byte,
+and is checked against `max_bytes`. An override affects standalone size queries;
+the writer always checks actual emitted bytes, so reporting a smaller size
+cannot bypass output limits. Record serialization measures its actual wire
+output rather than summing potentially inaccurate child estimates.
+
+Both custom forms also support `initialize_shared_instance`,
+`initialize_instance`, and prototype `object.new(value = nil, parent = nil)`.
+Call `super` from lifecycle overrides. Shared setup runs for class construction;
+`clear` and prototype construction run per-instance initialization. A Primitive's
+private record storage is reset with its value. Successful custom reads retain
+hook instance state as well as private wire fields; failed reads restore the
+previous state. See [data-object lifecycle](value-lifecycle.md) for callbacks,
+prototype schemas, and wrapper APIs.
+
 Custom Ruby hook code is trusted application code: the library bounds cursor
 operations and emitted bytes, but cannot bound a hook's own loop iterations or
 temporary allocations. Hooks should express their own format-specific bounds
@@ -240,10 +257,11 @@ and
 [upstream `Primitive`](https://github.com/dmendel/bindata/blob/055151897d52e94f8b703d91df3cacd0bdeba7a1/lib/bindata/primitive.rb)
 at the pinned BinData 3.0.1 oracle revision.
 
-This implementation uses explicit type registration, declared parameters,
+This implementation uses strict type registration, declared parameters,
 ordinary Ruby record field values, immutable descriptors, and bounded I/O.
-It does not implement upstream's plugin mixins, unrestricted stream transforms,
-`initialize_shared_instance` / `initialize_instance` protocol, or custom
-`do_num_bytes` overrides. Hook errors use this library's error classes; truncated
-input raises `BinData::TruncatedError`. The stricter read-only computed-value
-behavior and serialization-based size calculation also apply to custom types.
+Upstream's argument-processor/plugin classes and internal `Framework#do_read`
+and `do_write` protocol are represented here by descriptors and the documented
+BasePrimitive/Primitive codec hooks. They are not separate extension points.
+Hook errors use this library's error classes; truncated input raises
+`BinData::TruncatedError`. Computed values remain read-only, and size estimates
+never replace the actual bounds checked during serialization.

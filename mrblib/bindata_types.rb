@@ -1,13 +1,223 @@
 # Immutable type descriptors shared by record fields, arrays and scalar values.
 module BinData
-  @types = {}
+  class UnRegisteredTypeError < SchemaError; end
+
+  # Namespace names are normalized without requiring mruby-regexp. A registry
+  # never silently replaces a different type with the same normalized name.
+  class Registry
+    def self.underscore_name(value)
+      text = value.is_a?(Module) ? value.name : value.to_s
+      raise SchemaError, 'an anonymous namespace has no type name' unless text
+      bytes, result, index = text.bytes, '', 0
+      while index < bytes.length
+        byte = bytes[index]
+        if byte == 58 && bytes[index + 1] == 58
+          result << '_' unless result.empty? || result.getbyte(result.bytesize - 1) == 95
+          index += 2
+          next
+        end
+        upper = byte >= 65 && byte <= 90
+        previous = index > 0 ? bytes[index - 1] : nil
+        following = bytes[index + 1]
+        if upper && previous && previous != 95 && previous != 58 &&
+            ((previous >= 97 && previous <= 122) || (previous >= 48 && previous <= 57) ||
+             (previous >= 65 && previous <= 90 && following && following >= 97 && following <= 122))
+          result << '_'
+        end
+        result << (upper ? byte + 32 : (byte == 45 ? 95 : byte)).chr
+        index += 1
+      end
+      result
+    end
+
+    def underscore_name(value); self.class.underscore_name(value); end
+
+    def initialize(builtins = false)
+      @types, @builtins = {}, builtins
+    end
+
+    def register(namespace, name, type)
+      validate_registration(namespace, name, type)
+      key = full_name(namespace, name)
+      @types[key] = type
+      type
+    end
+
+    def validate_registration(namespace, name, type)
+      key = full_name(namespace, name)
+      raise SchemaError, 'a registered type needs a name' if key.empty?
+      existing = @types[key]
+      if existing && !existing.equal?(type)
+        raise SchemaError, "type #{key} is already registered"
+      end
+      type
+    end
+
+    def unregister(namespace, name)
+      @types.delete(full_name(namespace, name))
+    end
+
+    def lookup(namespace, name, hints = {})
+      BinData.refresh_type_classes if @builtins
+      result = find(namespace, name, hints)
+      raise UnRegisteredTypeError, "unknown type #{name}" unless result
+      result
+    end
+
+    def find(namespace, name, hints = {})
+      raise SchemaError, 'type lookup hints must be a Hash' unless hints.is_a?(::Hash)
+      text = underscore_name(name)
+      candidates = names_for(text, hints[:endian])
+      if @builtins
+        builtin = candidates.dup
+        builtin.reverse! if numeric_name?(text)
+        builtin.each do |candidate|
+          value = @types["bin_data_#{candidate}"]
+          return value if value && BinData.builtin_type_name?(candidate.to_sym)
+        end
+      end
+      prefixes = hints[:search_prefix] || []
+      prefixes = [prefixes] unless prefixes.is_a?(::Array)
+      prefixes.each do |prefix|
+        prefixed = names_for("#{underscore_name(prefix)}_#{text}", hints[:endian])
+        value = find_in_namespaces(namespace, prefixed, hints[:search_namespace])
+        return value if value
+        prefixed.each do |candidate|
+          suffix, matches = "_#{candidate}", []
+          @types.each do |registered, type|
+            if registered == candidate || registered.byteslice(-suffix.bytesize, suffix.bytesize) == suffix
+              matches << type unless matches.any? { |other| other.equal?(type) }
+            end
+          end
+          raise SchemaError, "ambiguous type prefix #{prefix} for #{name}" if matches.length > 1
+          return matches[0] unless matches.empty?
+        end
+      end
+      find_in_namespaces(namespace, candidates, hints[:search_namespace])
+    end
+
+    private
+
+    def full_name(namespace, name)
+      prefix = namespace.nil? ? '' : underscore_name(namespace)
+      suffix = underscore_name(name)
+      prefix.empty? ? suffix : "#{prefix}_#{suffix}"
+    end
+
+    def names_for(name, endian)
+      result = [name]
+      if endian == :big || endian == :little
+        suffix = endian == :big ? 'be' : 'le'
+        result << "#{name}#{numeric_name?(name) ? '' : '_'}#{suffix}"
+      end
+      result
+    end
+
+    def numeric_name?(name)
+      prefix = if name.byteslice(0, 4) == 'uint'
+        4
+      elsif name.byteslice(0, 3) == 'int'
+        3
+      elsif name.byteslice(0, 5) == 'float'
+        5
+      else
+        return false
+      end
+      digits = name.byteslice(prefix, name.bytesize - prefix)
+      !digits.empty? && digits.bytes.all? { |byte| byte >= 48 && byte <= 57 }
+    end
+
+    def find_in_namespaces(namespace, names, search_namespaces)
+      raw = namespace.is_a?(Module) ? namespace.name : namespace.to_s
+      parts = (raw || '').split('::')
+      levels = []
+      until parts.empty?
+        levels << parts.join('::')
+        parts.pop
+      end
+      levels << ''
+      searches = search_namespaces || []
+      searches = [searches] unless searches.is_a?(::Array)
+      levels.each do |level|
+        scopes = [level]
+        searches.each do |extra|
+          extra = extra.is_a?(Module) ? extra.name : extra.to_s
+          raise SchemaError, 'an anonymous namespace cannot be searched' unless extra
+          scopes << (level.empty? || extra.byteslice(0, 2) == '::' ? extra : "#{level}::#{extra}")
+        end
+        scopes.each do |scope|
+          names.each do |name|
+            value = @types[full_name(scope, name)]
+            return value if value
+          end
+        end
+      end
+      nil
+    end
+  end
+
+  RegisteredClasses = Registry.new(true)
+  @type_classes = []
+  @automatic_type_names = {}
+  @rejected_type_classes = {}
   @descriptor_builders = {}
   @type_matchers = []
   BUILTIN_TYPES = [:integer, :uint, :int, :string, :stringz, :array, :record, :rest, :buffer, :count_bytes_remaining].freeze
 
+  def self.track_type_class(klass)
+    register_type_class(klass)
+    @type_classes << klass unless @type_classes.include?(klass)
+    klass
+  end
+
+  def self.register_type_class(klass)
+    return if klass.respond_to?(:abstract_endian_schema?) && klass.abstract_endian_schema?
+    name = klass.name
+    return if !name || name.empty? || @automatic_type_names[klass] == name
+    RegisteredClasses.register('', name, klass)
+    @automatic_type_names[klass] = name
+  end
+
+  def self.refresh_type_classes
+    return if @refreshing_type_classes
+    @refreshing_type_classes = true
+    begin
+      @type_classes.each do |klass|
+        next if @rejected_type_classes[klass]
+        klass.__publish_endian_variants if klass.respond_to?(:__publish_endian_variants)
+        begin
+          register_type_class(klass)
+        rescue SchemaError => error
+          @rejected_type_classes[klass] = error
+          raise error
+        end
+      end
+    ensure
+      @refreshing_type_classes = false
+    end
+  end
+
+  def self.unregister_type_class(klass)
+    name = @automatic_type_names[klass]
+    RegisteredClasses.unregister('', name) if name
+  end
+
+  def self.builtin_type_name?(name)
+    return true if @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
+    @type_matchers.each do |matcher|
+      begin
+        return true if matcher.call(name, {}, {}, 0)
+      rescue SchemaError
+        return true
+      end
+    end
+    false
+  end
+
   def self.register_descriptor(name, &builder)
     raise SchemaError, 'descriptor registration requires a Symbol and block' unless name.is_a?(Symbol) && builder
-    if @types[name] || @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
+    name = Registry.underscore_name(name).to_sym
+    if RegisteredClasses.find('', name) || @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
       raise SchemaError, "type #{name} is already registered"
     end
     @descriptor_builders[name] = builder
@@ -18,36 +228,28 @@ module BinData
     @type_matchers << matcher
   end
 
-  def self.known_type?(name)
-    return true if @types[name] || @descriptor_builders[name] || Record::INTEGER_TYPES[name] || BUILTIN_TYPES.include?(name)
-    @type_matchers.each do |matcher|
-      begin
-        return true if matcher.call(name, {}, {}, 0)
-      rescue SchemaError
-        # A recognized dynamic name can require additional parameters.
-        return true
-      end
-    end
-    false
+  def self.known_type?(name, defaults = {})
+    name = Registry.underscore_name(name).to_sym
+    builtin_type_name?(name) || !lookup(name, defaults).nil?
   end
 
   def self.register(name, klass)
     valid_class = klass.is_a?(Class) && (klass < Record || (const_defined?(:Scalar) && klass < Scalar))
+    valid_class ||= klass.is_a?(Record) || (const_defined?(:Scalar) && klass.is_a?(Scalar))
     unless name.is_a?(Symbol) && valid_class
-      raise SchemaError, 'register expects a Symbol and a Record or Scalar subclass'
+      raise SchemaError, 'register expects a Symbol and a Record or Scalar class or prototype'
     end
-    if !@types[name] && known_type?(name)
+    name = Registry.underscore_name(name).to_sym
+    if builtin_type_name?(name)
       raise SchemaError, "type #{name} is built in"
     end
-    if @types[name] && @types[name] != klass
-      raise SchemaError, "type #{name} is already registered"
-    end
-    @types[name] = klass
-    klass
+    refresh_type_classes
+    RegisteredClasses.register('', name, klass)
   end
 
-  def self.lookup(name)
-    @types[name]
+  def self.lookup(name, defaults = {})
+    refresh_type_classes
+    RegisteredClasses.find(defaults[:namespace] || '', name, defaults)
   end
 
   def self.type(spec, options = {}, defaults = {}, depth = 0)
@@ -64,6 +266,13 @@ module BinData
       return spec
     end
     if spec.is_a?(Class)
+      if spec.respond_to?(:abstract_endian_schema?) && spec.abstract_endian_schema?
+        order = options.key?(:endian) ? options[:endian] : defaults[:endian]
+        selected = spec.endian_variant(order)
+        effective = options.dup
+        effective.delete(:endian)
+        return type(selected, effective, defaults, depth + 1)
+      end
       if spec.respond_to?(:descriptor)
         return spec.descriptor(options, defaults)
       elsif spec < Record
@@ -73,9 +282,12 @@ module BinData
       end
       raise SchemaError, 'type classes must derive from Record or Scalar'
     end
-    raise SchemaError, 'type must be a Symbol, class, descriptor, or [type, options]' unless spec.is_a?(Symbol)
-    registered = lookup(spec)
-    return type(registered, options, defaults, depth + 1) if registered
+    if spec.is_a?(Record) || (const_defined?(:Scalar) && spec.is_a?(Scalar))
+      raise SchemaError, 'a type prototype does not accept more options' unless options.empty?
+      return spec.__prototype_descriptor(defaults)
+    end
+    raise SchemaError, 'type must be a Symbol, class, prototype, descriptor, or [type, options]' unless spec.is_a?(Symbol)
+    spec = Registry.underscore_name(spec).to_sym
     builder = @descriptor_builders[spec]
     return builder.call(options, defaults, depth) if builder
     @type_matchers.each do |matcher|
@@ -95,12 +307,24 @@ module BinData
       IntegerType.new(options, defaults)
     when :string then StringType.new(options, defaults)
     when :stringz then StringzType.new(options, defaults)
-    when :record then RecordType.new(options, defaults)
+    when :record
+      klass = options[:type]
+      if klass.is_a?(Class) && klass.respond_to?(:abstract_endian_schema?) && klass.abstract_endian_schema?
+        effective = options.dup
+        order = effective.key?(:endian) ? effective.delete(:endian) : defaults[:endian]
+        effective[:type] = klass.endian_variant(order)
+        RecordType.new(effective, defaults)
+      else
+        RecordType.new(options, defaults)
+      end
     when :array then ArrayType.new(options, defaults, depth)
     when :rest then RestType.new(options, defaults)
     when :count_bytes_remaining then RemainingType.new(options, defaults)
     when :buffer then BufferType.new(options, defaults, depth)
-    else raise SchemaError, "unknown type #{spec}"
+    else
+      registered = lookup(spec, defaults)
+      raise SchemaError, "unknown type #{spec}" unless registered
+      type(registered, options, defaults, depth + 1)
     end
   end
 
@@ -124,7 +348,7 @@ module BinData
       end
       if options.key?(:byte_align)
         alignment = options[:byte_align]
-        unless alignment.is_a?(Symbol) || alignment.is_a?(Proc) ||
+        unless alignment.is_a?(Symbol) || Expressions.callable?(alignment) ||
             (alignment.is_a?(::Integer) && alignment > 0)
           raise SchemaError, 'byte_align must be a positive Integer, Symbol, or Proc'
         end
@@ -133,7 +357,7 @@ module BinData
       end
       if options.key?(:pad_byte)
         fill = options[:pad_byte]
-        unless fill.is_a?(Symbol) || fill.is_a?(Proc) || (fill.is_a?(::Integer) && fill >= 0 && fill <= 255)
+        unless fill.is_a?(Symbol) || Expressions.callable?(fill) || (fill.is_a?(::Integer) && fill >= 0 && fill <= 255)
           raise SchemaError, 'pad_byte must be a byte Integer, Symbol, or Proc'
         end
       end
@@ -160,7 +384,7 @@ module BinData
           if names.include?(expression) && !seen[expression]
             raise SchemaError, "#{key} must refer to an earlier field"
           end
-        elsif !expression.is_a?(Proc) && !(expression.is_a?(::Integer) && expression >= 0)
+        elsif !Expressions.callable?(expression) && !(expression.is_a?(::Integer) && expression >= 0)
           raise SchemaError, "#{key} must be a nonnegative Integer, field Symbol, or Proc"
         end
       end
@@ -239,7 +463,7 @@ module BinData
         comparison = if value.is_a?(::Array) || value.is_a?(::Hash)
           Context.new(owner.type_context.limits)
         end
-        valid = expected.is_a?(Proc) ? owner.instance_exec(value, &expected) : Codec.values_equal?(value, expected, comparison)
+        valid = Expressions.callable?(expected) ? Expressions.evaluate(expected, owner, value) : Codec.values_equal?(value, expected, comparison)
         raise error_class, 'type assertion failed' unless valid
       end
       if @options.key?(:value) && !Codec.values_equal?(value, normalize(owner.evaluate_parameter(@options[:value]), owner))
@@ -403,7 +627,8 @@ module BinData
         super(parent, index)
       end
 
-      def evaluate_parameter(expression)
+      def evaluate_parameter(expression, overrides = nil)
+        return super if overrides
         return @element if expression == :element
         return @array if expression == :array
         super
@@ -420,8 +645,8 @@ module BinData
       if @options.key?(:initial_length) && @options.key?(:read_until)
         raise SchemaError, 'array initial_length and read_until are mutually exclusive'
       end
-      if @options.key?(:read_until) && @options[:read_until] != :eof && !@options[:read_until].is_a?(Proc)
-        raise SchemaError, 'array read_until must be a Proc or :eof'
+      if @options.key?(:read_until) && @options[:read_until] != :eof && !Expressions.callable?(@options[:read_until])
+        raise SchemaError, 'array read_until must be callable or :eof'
       end
       if @options.key?(:strict_length)
         unless @options[:strict_length] == true || @options[:strict_length] == false
@@ -437,7 +662,7 @@ module BinData
 
     def fixed_length?; @options.key?(:initial_length); end
     def eof?; @options[:read_until] == :eof; end
-    def sentinel?; @options[:read_until].is_a?(Proc); end
+    def sentinel?; Expressions.callable?(@options[:read_until]); end
     def strict_length?; @options.key?(:strict_length) ? @options[:strict_length] : true; end
 
     def declared_length(owner, error_class = DecodeError)
