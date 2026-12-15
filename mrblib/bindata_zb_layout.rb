@@ -5,7 +5,7 @@ module BinData
     CHUNK_BYTES = 4096
 
     def self.validate_expression(expression, name, minimum = 0)
-      return if expression.is_a?(Symbol) || expression.is_a?(Proc)
+      return if expression.is_a?(Symbol) || Expressions.callable?(expression)
       unless expression.is_a?(::Integer) && expression >= minimum
         adjective = minimum == 0 ? 'nonnegative' : 'positive'
         raise SchemaError, "#{name} must be a #{adjective} Integer, Symbol, or Proc"
@@ -15,7 +15,7 @@ module BinData
     def self.validate_padding_options(options)
       if options.key?(:pad_byte)
         expression = options[:pad_byte]
-        unless expression.is_a?(Symbol) || expression.is_a?(Proc) ||
+        unless expression.is_a?(Symbol) || Expressions.callable?(expression) ||
             (expression.is_a?(::Integer) && expression >= 0 && expression <= 255)
           raise SchemaError, 'pad_byte must be a byte Integer, Symbol, or Proc'
         end
@@ -121,15 +121,64 @@ module BinData
     end
   end
 
-  class SkipType < Type
-    TARGET_OPTIONS = [:length, :to_abs_offset, :to_rel_offset].freeze
+  # Scan history belongs to the individual value, never the shared descriptor.
+  # The descriptor exposes an empty String while retaining private wire state.
+  class SkipValue
+    attr_reader :skipped_length
 
-    def initialize(options, defaults = {})
+    def initialize(length)
+      @skipped_length = length
+      freeze
+    end
+
+    def snapshot_with_context(context); ''.b; end
+    def copy_with_context(context); SkipValue.new(@skipped_length); end
+    def snapshot; ''.b; end
+    def to_s; ''.b; end
+    def to_str; ''.b; end
+    def empty?; true; end
+    def ==(other); other.is_a?(SkipValue) || (other.is_a?(::String) && other.empty?); end
+  end
+
+  class ScanProbeScope < ElementScope
+    # A successful candidate must include all of its own deferred validations.
+    # The surrounding traversal's deferred jobs remain in a separate operation.
+    def self.auto_call_delayed_io?; true; end
+
+    def initialize(owner, context)
+      @context = context
+      @parent, @index = owner, owner.respond_to?(:index) ? owner.index : nil
+    end
+
+    def type_context; @context; end
+    def active_type_context; @context; end
+    def defer_type_validation(descriptor, value, scope = self)
+      DeferredIO.validate(@context) { descriptor.check_value(scope, value, DecodeError) }
+    end
+  end
+
+  class SkipType < Type
+    TARGET_OPTIONS = [:length, :to_abs_offset, :to_rel_offset, :until_valid, :pattern].freeze
+
+    def initialize(options, defaults = {}, depth = 0)
       super(:skip, options, TARGET_OPTIONS + [:pad_byte, :verify_padding])
       selected = TARGET_OPTIONS.select { |key| @options.key?(key) }
-      raise SchemaError, 'skip requires exactly one of length, to_abs_offset, or to_rel_offset' unless selected.length == 1
+      unless selected.length == 1
+        raise SchemaError, 'skip requires exactly one of length, to_abs_offset, to_rel_offset, until_valid, or pattern'
+      end
       @target_option = selected[0]
-      Layout.validate_expression(@options[@target_option], @target_option)
+      if @target_option == :until_valid
+        @type = BinData.type(@options[:until_valid], {}, defaults, depth + 1)
+        @options[:until_valid] = @type
+      elsif @target_option == :pattern
+        pattern = @options[:pattern]
+        unless pattern.is_a?(::String) && !pattern.empty?
+          raise SchemaError, 'skip pattern must be a nonempty literal String'
+        end
+        @options[:pattern] = pattern.dup.b.freeze
+      else
+        Layout.validate_expression(@options[@target_option], @target_option)
+      end
       Layout.validate_padding_options(@options)
       Layout.reject_payload_options(@options)
       finish
@@ -137,23 +186,28 @@ module BinData
 
     def validate_references(seen, names)
       super
-      Layout.validate_reference(@options[@target_option], @target_option, seen, names)
+      Layout.validate_reference(@options[@target_option], @target_option, seen, names) unless scanning?
       Layout.validate_reference(@options[:pad_byte], :pad_byte, seen, names)
     end
 
     def validate_owner_references(owner)
       super
-      Layout.validate_owner_reference(@options[@target_option], @target_option, owner)
+      Layout.validate_owner_reference(@options[@target_option], @target_option, owner) unless scanning?
       Layout.validate_owner_reference(@options[:pad_byte], :pad_byte, owner)
     end
 
-    def default_value(owner, context = nil); ''.b; end
+    def default_value(owner, context = nil); scanning? ? SkipValue.new(0) : ''.b; end
+
+    def expose(value, owner); ''.b; end
 
     def normalize(value, owner)
+      return value if value.is_a?(SkipValue)
       value = value.snapshot if value.is_a?(Scalar)
       raise TypeError, 'skip has an empty String value' unless value.is_a?(::String) && value.empty?
-      ''.b
+      default_value(owner)
     end
+
+    def scanning?; @target_option == :until_valid || @target_option == :pattern; end
 
     def padding_length(owner, cursor, writing)
       error_class = writing ? EncodeError : DecodeError
@@ -166,14 +220,73 @@ module BinData
     end
 
     def read(owner, reader, context)
-      Layout.pad(owner, self, reader, padding_length(owner, reader, false), false)
-      ''.b
+      count = scanning? ? scan_length(owner, reader, context) : padding_length(owner, reader, false)
+      Layout.pad(owner, self, reader, count, false)
+      scanning? ? SkipValue.new(count) : ''.b
     end
 
     def write(owner, value, writer, context)
-      normalize(value, owner)
-      Layout.pad(owner, self, writer, padding_length(owner, writer, true), true)
+      normalized = normalize(value, owner)
+      count = scanning? ? normalized.skipped_length : padding_length(owner, writer, true)
+      Layout.pad(owner, self, writer, count, true)
       nil
+    end
+
+    private
+
+    def scan_length(owner, reader, context)
+      unless reader.bounded? && reader.seekable?
+        raise CapabilityError, 'skip scanning requires a bounded seekable reader'
+      end
+      reader.align_byte
+      reader.mark_position
+      origin = reader.absolute_offset
+      boundary = origin + reader.remaining
+      reference = reader.position_reference
+      position, partial = origin, false
+      scope = ScanProbeScope.new(owner, context)
+      while position < boundary || (@target_option == :until_valid && position == boundary)
+        context.scan_byte
+        matched = false
+        begin
+          reference.with_offset(position) do |probe|
+            if @target_option == :pattern
+              pattern = @options[:pattern]
+              count = pattern.bytesize < probe.remaining ? pattern.bytesize : probe.remaining
+              bytes = probe.read(count)
+              matched = count == pattern.bytesize && bytes == pattern
+              partial ||= count < pattern.bytesize && bytes == pattern.byteslice(0, count)
+            else
+              validate_probe(scope, probe, context)
+              matched = true
+            end
+          end
+        rescue TruncatedError
+          partial = true if position < boundary
+        rescue DecodeError
+          # Invalid candidate bytes are expected; schema, capability, user
+          # callback and resource-budget errors propagate to the caller.
+        end
+        return position - origin if matched
+        position += 1
+      end
+      if partial
+        raise TruncatedError, 'skip scan ended with an incomplete candidate'
+      end
+      raise DecodeError, 'skip scan found no matching candidate'
+    end
+
+    def validate_probe(scope, reader, context)
+      storage = DeferredIO.operation_context(context)
+      previous = storage.instance_variable_get(:@deferred_operation)
+      storage.instance_variable_set(:@deferred_operation, nil)
+      begin
+        DeferredIO.with_operation(scope, reader, :read) do
+          @type.read_checked(scope, reader, context)
+        end
+      ensure
+        storage.instance_variable_set(:@deferred_operation, previous)
+      end
     end
   end
 
@@ -250,6 +363,70 @@ module BinData
 
   class Skip < Scalar
     type_spec :skip
+
+    class << self
+      def validator_declarations
+        unless @validator_declarations
+          inherited = superclass.respond_to?(:validator_declarations) ? superclass.validator_declarations : nil
+          defaults = (inherited ? inherited.defaults : {}).merge(type_resolution_defaults)
+          @validator_declarations = CompoundDeclarations.new(defaults)
+          if inherited
+            superclass.lock_validator_schema!
+            @validator_declarations.entries.concat(inherited.entries)
+          end
+        end
+        @validator_declarations
+      end
+
+      def lock_validator_schema!
+        @validator_schema_locked = true
+        validator_declarations.entries.freeze
+        validator_declarations.defaults.freeze
+        lock_parameters!
+      end
+
+      def field(type, name = nil, options = {}, &block)
+        raise SchemaError, 'skip validator schema is already in use' if @validator_schema_locked
+        type_resolution_defaults.each { |key, value| validator_declarations.defaults[key] = value }
+        validator_declarations.field(type, name, options, &block)
+      end
+
+      def skip(name = nil, options = {}, &block); field(:skip, name, options, &block); end
+
+      def endian(order = nil)
+        raise SchemaError, 'skip validator schema is already in use' if order && @validator_schema_locked
+        validator_declarations.endian(order)
+      end
+
+      def overflow(policy = nil)
+        raise SchemaError, 'skip validator schema is already in use' if policy && @validator_schema_locked
+        validator_declarations.overflow(policy)
+      end
+
+      def descriptor(options = {}, defaults = {})
+        effective = prepare_parameters(options)
+        unless validator_declarations.entries.empty?
+          if effective.key?(:until_valid)
+            raise SchemaError, 'an inline skip validator cannot also declare until_valid'
+          end
+          @scan_validator ||= validator_declarations.to_struct
+          options = options.merge(:until_valid => @scan_validator)
+        end
+        result = super(options, defaults)
+        lock_validator_schema!
+        result
+      end
+
+      def method_missing(type, *args, &block)
+        return super unless BinData.known_type?(type, validator_declarations.defaults.merge(type_resolution_defaults))
+        raise ArgumentError, 'a skip validator declaration expects a name and optional options' if args.length > 2
+        field(type, args[0], args[1] || {}, &block)
+      end
+
+      def respond_to_missing?(type, include_private = false)
+        BinData.known_type?(type, validator_declarations.defaults.merge(type_resolution_defaults)) || super
+      end
+    end
   end
 
   class Align < Scalar
@@ -260,7 +437,7 @@ module BinData
     type_spec :resume_byte_alignment
   end
 
-  register_descriptor(:skip) { |options, defaults, depth| SkipType.new(options, defaults) }
+  register_descriptor(:skip) { |options, defaults, depth| SkipType.new(options, defaults, depth) }
   register_descriptor(:align) { |options, defaults, depth| AlignType.new(options, defaults) }
   register_descriptor(:resume_byte_alignment) { |options, defaults, depth| ResumeByteAlignmentType.new(options, defaults) }
 end

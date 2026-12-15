@@ -8,12 +8,15 @@ module BinData
                         :length, :read_length, :initial_length, :max_length,
                         :type, :exact, :fields, :choices, :selection, :copy_on_change,
                         :read_until, :strict_length, :byte_align, :pad_byte, :verify_padding,
-                        :boundary, :to_abs_offset, :to_rel_offset].freeze
+                        :boundary, :to_abs_offset, :to_rel_offset, :transform, :decoded_length,
+                        :read_abs_offset, :write_abs_offset, :until_valid, :pattern].freeze
     EXPRESSION_OPTIONS = [:initial_value, :value, :onlyif, :bits, :nbits,
                           :length, :read_length, :initial_length, :max_length, :selection,
-                          :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].freeze
+                          :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset,
+                          :transform, :decoded_length, :read_abs_offset, :write_abs_offset].freeze
     SIZE_OPTIONS = [:bits, :nbits, :length, :read_length, :initial_length, :max_length,
-                    :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset].freeze
+                    :byte_align, :pad_byte, :boundary, :to_abs_offset, :to_rel_offset, :decoded_length,
+                    :read_abs_offset, :write_abs_offset].freeze
 
     def initialize(klass, parameters, defaults)
       @scalar_class = klass
@@ -26,20 +29,20 @@ module BinData
       # A field's supplied expressions belong to its containing object. Class
       # defaults belong to the scalar instance, where custom parameters live.
       parameters.each do |name, expression|
-        if EXPRESSION_OPTIONS.include?(name) && (expression.is_a?(Proc) || expression.is_a?(Symbol))
+        if EXPRESSION_OPTIONS.include?(name) && (Expressions.callable?(expression) || expression.is_a?(Symbol))
           options[name] = lambda do
             evaluator = parent || self
             evaluator.evaluate_parameter(expression)
           end
-        elsif name == :read_until && expression.is_a?(Proc)
+        elsif name == :read_until && Expressions.callable?(expression)
           options[name] = lambda do
             evaluator = parent.parent || parent
             ArrayType::TerminationScope.new(evaluator, index, element, array).evaluate_parameter(expression)
           end
-        elsif name == :assert && expression.is_a?(Proc)
+        elsif name == :assert && Expressions.callable?(expression)
           options[name] = lambda do |value|
             evaluator = parent || self
-            expression.arity == 0 ? evaluator.instance_exec(&expression) : evaluator.instance_exec(value, &expression)
+            expression.arity == 0 ? Expressions.evaluate(expression, evaluator) : Expressions.evaluate(expression, evaluator, value)
           end
         end
       end
@@ -56,6 +59,7 @@ module BinData
 
     def validate_references(seen, names)
       (SIZE_OPTIONS + [:onlyif, :selection]).each do |key|
+        next if @type.kind == :delayed_io && (key == :read_abs_offset || key == :write_abs_offset)
         expression = @parameters[key]
         if expression.is_a?(Symbol) && names.include?(expression) && !seen[expression]
           raise SchemaError, "#{key} must refer to an earlier field"
@@ -89,7 +93,7 @@ module BinData
     def write(owner, value, writer, context); @type.write(scope(owner), value, writer, context); end
   end
 
-  class Scalar
+  class Scalar < Base
     extend ParameterDeclarations
     include Parameterized
 
@@ -106,6 +110,7 @@ module BinData
 
       def descriptor(options = {}, defaults = {})
         raise SchemaError, 'Scalar requires a concrete type' unless type_spec
+        defaults = descriptor_resolution_defaults(defaults)
         result = if parameter_names.empty?
           BinData.type(type_spec, options, defaults)
         else
@@ -115,12 +120,12 @@ module BinData
         result
       end
 
-      def read(source, parameters = {}, limits = {})
-        new(parameters).read(source, limits)
+      def read(source, parameters = {}, limits = {}, &block)
+        new(parameters).read(source, limits, &block)
       end
 
-      def read_exact(source, parameters = {}, limits = {})
-        new(parameters).read_exact(source, limits)
+      def read_exact(source, parameters = {}, limits = {}, &block)
+        new(parameters).read_exact(source, limits, &block)
       end
     end
 
@@ -128,16 +133,23 @@ module BinData
 
     def initialize(*args)
       raise ArgumentError, 'expected an optional value, parameters Hash, and parent' if args.length > 3
-      assigned = !args.empty? && !args[0].is_a?(::Hash)
+      assigned = !args.empty? && !args[0].is_a?(::Hash) && !args[0].nil?
       parameters = assigned ? (args[1] || {}) : (args[0] || {})
+      parameters = args[1] || {} if args[0].nil? && args.length > 1
       raise ArgumentError, 'parameters must be a Hash' unless parameters.is_a?(::Hash)
-      raise ArgumentError, 'a parameters Hash must be the last argument' if !assigned && args.length > 1 && !args[1].nil?
-      __bind(args[2]) if args.length == 3
+      bound_parent = args.length == 3 ? args[2] : (!assigned && args[0].is_a?(::Hash) ? args[1] : nil)
+      if !bound_parent.nil? && !bound_parent.respond_to?(:type_context)
+        raise ArgumentError, 'parent must be a data object or parameter scope'
+      end
+      __bind(bound_parent) unless bound_parent.nil?
       __initialize_parameters(parameters)
+      @scalar_parameter_inputs = parameters.dup.freeze
+      @scalar_parameters = self.class.prepare_parameters(parameters).freeze
       @descriptor = self.class.descriptor(parameters)
       @descriptor.validate_references({}, [])
       @descriptor.validate_owner_references(self)
-      clear
+      initialize_shared_instance
+      initialize_instance
       assign(args[0]) if assigned
     end
 
@@ -153,7 +165,9 @@ module BinData
     def value
       computed = @descriptor.computed?
       if @materialized && !computed
-        @value = @descriptor.normalize_cached(@value, self)
+        active = active_type_context
+        validation = active ? Context.new(active.limits) : nil
+        @value = @descriptor.normalize_cached(@value, self, validation)
         return @descriptor.expose(@value, self)
       end
       raise SchemaError, 'cyclic scalar value/default' if @evaluating
@@ -181,37 +195,34 @@ module BinData
     end
 
     def clear
-      @value = nil
-      @assigned = @materialized = @evaluating = false
+      initialize_instance
       self
     end
 
     def clear?; !@assigned; end
 
-    def read(source, limits = {})
-      read_value(source, limits, false)
+    def read(source, limits = {}, &block)
+      read_value(source, limits, false, &block)
+      self
     end
 
-    def read_exact(source, limits = {})
+    def read_exact(source, limits = {}, &block)
       raise TypeError, 'read_exact requires a String' unless source.is_a?(::String)
-      read_value(source, limits, true)
+      read_value(source, limits, true, &block)
+      self
     end
 
-    def to_binary_s(limits = {})
+    def to_binary_s(limits = {}, &block)
       context = Context.new(limits)
       writer = Writer.new(context)
-      with_scalar_layout(writer) do
-        with_scalar_context(context) do
-          result = raw_value
-          @descriptor.check_value(self, result, EncodeError)
-          Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
-          @descriptor.write(self, result, writer, context)
-        end
-      end
+      __write_to_cursor(writer, context, &block)
       writer.bytes
     end
 
-    def num_bytes(limits = {}); to_binary_s(limits).bytesize; end
+    def num_bytes(limits = {})
+      context = Context.new(limits)
+      with_scalar_context(context) { checked_num_bytes(do_num_bytes, context) }
+    end
 
     def measure_layout!(limits = {})
       raise SchemaError, 'cannot measure layout during a traversal' unless @layout_origin_bit.nil?
@@ -219,9 +230,14 @@ module BinData
       self
     end
 
-    def write(stream, limits = {})
+    def write(stream, limits = {}, &block)
+      if stream.is_a?(Writer)
+        raise ArgumentError, 'an existing Writer already owns its limits' unless limits.empty?
+        __write_to_cursor(stream, stream.context, &block)
+        return self
+      end
       raise TypeError, 'write expects a blocking write(bytes) object' unless stream.respond_to?(:write)
-      bytes = to_binary_s(limits)
+      bytes = to_binary_s(limits, &block)
       offset = 0
       while offset < bytes.bytesize
         count = stream.write(bytes.byteslice(offset, bytes.bytesize - offset))
@@ -231,6 +247,39 @@ module BinData
         offset += count
       end
       self
+    end
+
+    def write_direct(stream, limits = {}, &block)
+      context = Context.new(limits)
+      writer = Writer.new(stream, context)
+      __write_to_cursor(writer, context, &block)
+      writer.align_byte
+      self
+    end
+
+    def __prototype_descriptor(defaults = {}); @descriptor; end
+
+    def has_parameter?(name)
+      (@scalar_parameters && @scalar_parameters.key?(name)) || super
+    end
+
+    def get_parameter(name)
+      @scalar_parameters && @scalar_parameters.key?(name) ? @scalar_parameters[name] : super
+    end
+
+    def eval_parameter(name, overrides = nil)
+      return super if self.class.parameter_names.include?(name)
+      unless @scalar_parameters && @scalar_parameters.key?(name)
+        return nil if ParameterizedType::STANDARD_OPTIONS.include?(name)
+        return super
+      end
+      unless overrides.nil? || overrides.is_a?(::Hash)
+        raise SchemaError, 'parameter evaluation overrides must be a Hash'
+      end
+      __guard_parameter(name) do
+        scope = @scalar_parameter_inputs.key?(name) && @parent ? @parent : self
+        scope.evaluate_parameter(@scalar_parameters[name], overrides)
+      end
     end
 
     def to_i
@@ -243,7 +292,7 @@ module BinData
     def inspect; "#<#{self.class}: #{value.inspect}>"; end
     def ==(other); Codec.values_equal?(value, other.is_a?(Scalar) ? other.value : other); end
 
-    def evaluate_parameter(expression)
+    def evaluate_parameter(expression, overrides = nil)
       super
     end
 
@@ -264,11 +313,35 @@ module BinData
       if @parent
         @parent.defer_type_validation(descriptor, value, scope)
       else
-        descriptor.check_value(scope, value, DecodeError)
+        DeferredIO.validate(type_context) { descriptor.check_value(scope, value, DecodeError) }
       end
     end
 
     private
+
+    def initialize_instance
+      super
+      @value = nil
+      @assigned = @materialized = @evaluating = false
+    end
+
+    def do_num_bytes
+      to_binary_s(type_context.limits).bytesize
+    end
+
+    def __write_to_cursor(writer, context, &block)
+      with_scalar_layout(writer) do
+        with_scalar_context(context) do
+          DeferredIO.with_operation(self, writer, :write) do
+            result = raw_value
+            @descriptor.check_value(self, result, EncodeError)
+            Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
+            @descriptor.write(self, result, writer, context)
+            block.call(self) if block
+          end
+        end
+      end
+    end
 
     def with_scalar_layout(cursor)
       previous = @layout_origin_bit
@@ -318,7 +391,7 @@ module BinData
       end
     end
 
-    def read_value(source, limits, exact)
+    def read_value(source, limits, exact, &block)
       if source.is_a?(Reader)
         raise ArgumentError, 'an existing Reader already owns its limits' unless limits.empty?
         reader, context = source, source.context
@@ -326,24 +399,34 @@ module BinData
         context = Context.new(limits)
         reader = Reader.new(source, context)
       end
-      decoded = nil
-      with_scalar_layout(reader) do
-        with_scalar_context(context) do
-          Layout.align_field(self, @descriptor, reader, __layout_origin_bit, false)
-          decoded = @descriptor.read(self, reader, context)
-          raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
-          @descriptor.check_value(self, decoded, DecodeError)
+      previous = [@value, @assigned, @materialized, @evaluating]
+      success = false
+      begin
+        with_scalar_layout(reader) do
+          with_scalar_context(context) do
+            decoded = nil
+            DeferredIO.with_operation(self, reader, :read) do
+              Layout.align_field(self, @descriptor, reader, __layout_origin_bit, false)
+              decoded = @descriptor.read(self, reader, context)
+              @value = decoded
+              @assigned = @materialized = true
+              block.call(self) if block
+            end
+            raise DecodeError, 'trailing bytes after scalar' if exact && reader.offset != source.bytesize
+            @descriptor.check_value(self, decoded, DecodeError)
+          end
         end
+        success = true
+        self
+      ensure
+        @value, @assigned, @materialized, @evaluating = previous unless success
       end
-      @value = decoded
-      @assigned = @materialized = true
-      self
     end
 
     def check_assertion(result, error_class)
       return unless @descriptor.options.key?(:assert)
       expected = @descriptor.options[:assert]
-      valid = expected.is_a?(Proc) ? instance_exec(result, &expected) : Codec.values_equal?(result, expected)
+      valid = Expressions.callable?(expected) ? Expressions.evaluate(expected, self, result) : Codec.values_equal?(result, expected)
       raise error_class, 'scalar assertion failed' unless valid
     end
   end

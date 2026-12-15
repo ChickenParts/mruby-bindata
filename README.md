@@ -86,9 +86,12 @@ class PositionedObject < BinData::Record
 end
 ```
 
-`BinData.register(:point, Point)` optionally enables `point :position` in later
-record definitions. Registration is explicit to avoid collisions between
-unrelated namespaces.
+Named subclasses are registered automatically using underscored names, so
+`point :position` resolves `Point` in the surrounding namespace. Use
+`search_namespace` or `search_prefix` for other namespaces, or
+`BinData.register(:coordinate, Point)` to create an explicit alias. Conflicting
+registrations are rejected. See [type names, parameters, and endian variants](docs/registry_and_parameters.md)
+for lookup rules and `endian :big_and_little` templates.
 
 ## Wider integers and standalone values
 
@@ -246,8 +249,8 @@ and explicit resizing. `uint8_array` fields and `BinData::Uint8Array` keep their
 bytes in compact String storage and expose a mutable `ByteArrayValue` proxy;
 snapshots return ordinary detached Ruby Arrays. General array fields retain
 ordinary Ruby Arrays. See [array values](docs/array-values.md) for the supported
-collection operations; slice assignment and count arguments to `pop`/`shift`
-remain unfinished.
+collection operations, including slice assignment and count-taking
+`pop`/`shift`, with typed normalization and retained compound state.
 
 ## Padding, alignment and field positions
 
@@ -273,7 +276,8 @@ Records expose `abs_offset`, `rel_offset`, `field_offset`, and
 `field_bit_offset` from actual traversal. Use `measure_layout!` or serialize
 again to refresh positions after changing values in place. See
 [layout and field positions](docs/layout.md) for origins, conditional fields,
-standalone layout classes, and the distinction from delayed I/O.
+standalone layout classes. [Delayed I/O](docs/delayed-io.md) covers offset-based
+payloads and [scanning](docs/scanning.md) covers bounded marker searches.
 
 ## Current supported features
 
@@ -281,30 +285,34 @@ standalone layout classes, and the distinction from delayed I/O.
 | --- | --- |
 | Integers | Named byte widths 8–128, generic byte widths through 65,536 bits; signed/unsigned and LE/BE |
 | Overflow | Record defaults and per-field/standalone `:raise`, `:wrap`, `:saturate` |
-| Standalone values | Integer/string/bit values, `Array`, `Uint8Array`, `Struct`, `Choice`, and layout classes |
+| Standalone values | Integer/string/bit/array values, compounds, layout, Buffer/Rest/CountBytesRemaining, Section and DelayedIO |
 | Bitfields | `bitN`, `sbitN`, `le` / `be`, dynamic `nbits:`, standalone `BitN` / `SbitN` |
-| Custom primitives | Record-backed `Primitive#get/#set`; `BasePrimitive` read/write/default hooks |
+| Custom primitives | Record-backed `Primitive#get/#set`; read/write/default/size and initialization hooks; prototype `new` |
 | Descriptors | Reusable `BinData.type(type, parameters)` and `field descriptor, :name` |
-| Parameters | Mandatory/optional/default declarations, inheritance, lazy parent/index scopes |
-| Byte order | `endian :little` / `:big`, or an explicit integer type |
+| Parameters | Mandatory/optional/default/exclusive declarations, inheritance, lazy parent/index scopes and method expressions |
+| Type lookup | Automatic names, explicit registration, namespace/prefix search and collision checks |
+| Byte order | `endian :little` / `:big`, generated `:big_and_little` variants, or an explicit integer type |
 | Binary strings | `string :name, length: n` or `read_length: n/:field/proc` |
 | NUL-terminated text | `stringz :name`, optionally `max_length:` including the NUL |
-| Nested records | `record :name, type: RecordClass`, or explicit type registration |
+| Nested records | `record :name, type: RecordClass`, automatically named classes, or explicit aliases |
 | Structs and choices | Inline/standalone `Struct`, `Choice`, tagged alternatives and `copy_on_change` |
 | Conditional and virtual fields | `onlyif:`, `hide`, anonymous declarations, `virtual` |
-| Arrays | Fixed counts, `read_until: Proc/:eof`, default-empty mode, recursive elements and contained blocks |
-| Byte arrays | Compact `Uint8Array` / `uint8_array`, fixed or EOF reads, mutable byte collection |
+| Arrays | Fixed counts, callable or `:eof` termination, default-empty mode, recursive elements and contained blocks |
+| Byte arrays | Compact `Uint8Array` / `uint8_array`, fixed or EOF reads, mutable collection, slices and count removals |
 | Layout | `skip`, `align`, `byte_align:`, `resume_byte_alignment`, optional fill/verification, field offsets |
 | Bounded I/O | `buffer`, `rest`, `count_bytes_remaining`, `Reader`/`Writer` regions and bounded seeks |
-| Defaults and computed values | `initial_value:`, `value:` (constant or Proc) |
+| Random access | `delayed_io`, explicit/automatic passes, root-relative offsets and bounded scans |
+| Transform sections | `section`, `IO::Transform`, identity/XOR, nested logical streams and expansion/work bounds |
+| Defaults and computed values | `initial_value:`, `value:` (constant or supported callable) |
 | Validation | `assert: expected_value` or `assert: ->(value) { ... }` |
 | Reading | `Record.read(bytes_or_stream)`, `Record.read_exact(bytes)`, instance equivalents |
-| Writing | `to_binary_s`, `write(stream)`, `num_bytes` |
+| Writing | `to_binary_s`, buffered `write(stream)`, direct `write_direct(stream)`/`write(writer)`, `num_bytes` |
 | Access | Named getters/setters, `[]`/`[]=`, `assign(hash)`, `snapshot` |
 
 Scalar getters return ordinary Ruby values, general arrays return Ruby arrays,
 compact byte arrays return `ByteArrayValue`, and nested records return record
-instances. Standalone typed wrappers are opt-in.
+instances. Delayed and section fields retain small typed proxies for explicit
+passes and encoded sizes. Standalone typed wrappers are opt-in.
 Array-held choices retain a small value proxy to preserve their branch state;
 record choice getters expose the selected ordinary value or nested Record.
 Schemas lock when first instantiated; subclasses inherit a separate field list.
@@ -323,7 +331,10 @@ packet = Packet.read_exact(bytes,
 
 Defaults are 16 MiB of consumed/emitted bytes, 65,536 elements per array,
 100,000 array elements in total, 64 levels of compound traversal, and 65,536
-seeks. Nested cursor regions also have a 64-level default bound. One budget follows the
+seeks. Output extent and scan positions each default to 16 MiB; deferred tasks
+default to 4,096. Sections separately bound encoded/decoded bytes (16 MiB each),
+transform work (64 MiB units), and expansion ratio (256).
+Nested cursor regions also have a 64-level default bound. One budget follows the
 whole operation. Incoming lengths and counts are checked before input reads or
 input-driven array allocation. Override limits per read/encode operation, using
 a trusted schema.
@@ -368,8 +379,9 @@ rake differential # Independent wire fixtures vs upstream in a separate VM
 ```
 
 Alternatively set `BINDATA_UPSTREAM_LIB=/path/to/bindata/lib` for the differential
-check without installing the upstream gem. The current suite compares 333
-cases, including array modes, compact byte arrays, and layout fixtures. It
+check without installing the upstream gem. The current suite compares 397
+cases, including arrays, layout, registry/endian variants, value lifecycle,
+offset-based I/O and transforms. It
 checks one documented mixed bit-order size difference while requiring all wire
 bytes to match their independent fixtures. The upstream dependency is only for
 testing.
@@ -398,6 +410,10 @@ on a physical 32-bit CPU.
   packed bits, compound declarations, and custom primitive hooks.
 * `mrblib/bindata_za_array_values.rb`, `bindata_zb_layout.rb`: standalone array
   collections, compact bytes, padding and alignment declarations.
+* `mrblib/bindata_zc_positions.rb`, `bindata_zc_streams.rb`, `bindata_zc_values.rb`:
+  retained position capabilities, direct output and public value lifecycle.
+* `mrblib/bindata_zd_sections.rb`, `bindata_ze_delayed.rb`: bounded transforms
+  and explicit/automatic delayed I/O.
 * `src/codec.c`, `include/mruby-bindata/codec.h`: standalone C99 codecs with
   bounded cursors, explicit byte order, and sticky errors.
 * `src/mruby_bindata.c`: mruby binding using 16-bit limbs, independent of
@@ -406,11 +422,12 @@ on a physical 32-bit CPU.
 * `docs/`: compatibility contract, validation, and development roadmap.
 
 The C cursor API is usable without a Ruby VM. The DSL currently executes in Ruby;
-it does not compile entire records into native descriptors. Remaining P0 work
-includes remaining array collection methods, endian variant generation,
-standalone bounded I/O wrappers, delayed I/O and sections/transforms. Floating
-point, the remaining upstream object API, and C record generation are also
-tracked in [the roadmap](docs/roadmap.md).
+it does not compile entire records into native descriptors. The P0 feature
+scope is implemented. Floating point, additional string/assertion options,
+reflection/tracing, optional compression providers and C record generation
+remain tracked in [the roadmap](docs/roadmap.md). See
+[compatibility](docs/compatibility.md) for the supported API and deliberate
+differences from upstream's object model.
 
 MIT licensed. The API is inspired by [dmendel/bindata](https://github.com/dmendel/bindata);
 this implementation is maintained independently by ChickenParts.

@@ -123,8 +123,8 @@ module BinData
         if @options.key?(:assert)
           expression = @options[:assert]
           evaluator = @parameters.key?(:assert) && object.parent ? object.parent : object
-          valid = if expression.is_a?(Proc)
-            expected = expression.arity == 0 ? evaluator.instance_exec(&expression) : evaluator.instance_exec(value, &expression)
+          valid = if Expressions.callable?(expression)
+            expected = expression.arity == 0 ? Expressions.evaluate(expression, evaluator) : Expressions.evaluate(expression, evaluator, value)
             expected == true || (expected != false && !expected.nil? && Codec.values_equal?(value, expected))
           else
             Codec.values_equal?(value, expression)
@@ -167,19 +167,20 @@ module BinData
       end
     end
 
-    def to_binary_s(limits = {})
-      context = Context.new(limits)
-      writer = Writer.new(context)
+    def __write_to_cursor(writer, context, &block)
       with_scalar_layout(writer) do
         __with_primitive_context(context) do
-          result = value
-          @descriptor.check_value(self, result, EncodeError)
-          Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
-          __primitive_write(result, writer, context)
+          DeferredIO.with_operation(self, writer, :write) do
+            result = value
+            @descriptor.check_value(self, result, EncodeError)
+            Layout.align_field(self, @descriptor, writer, __layout_origin_bit, true)
+            __primitive_write(result, writer, context)
+            block.call(self) if block
+          end
         end
       end
-      writer.bytes
     end
+    private :__write_to_cursor
 
     # These entry points allow descriptors to run hooks without starting a new
     # operation or bypassing a buffer's boundary. They are internal APIs.
@@ -220,6 +221,14 @@ module BinData
     end
 
     def __primitive_adopt(other)
+      # User hook state belongs to the successful candidate as well as its
+      # returned value. Runtime ownership and active traversal state stay here.
+      retained = [:@value, :@assigned, :@materialized, :@evaluating,
+                  :@active_context, :@layout_origin_bit, :@parent, :@index,
+                  :@parameter_evaluating, :@descriptor, :@primitive_storage]
+      other.instance_variables.each do |name|
+        instance_variable_set(name, other.instance_variable_get(name)) unless retained.include?(name)
+      end
       __primitive_accept_value(other.instance_variable_get(:@value))
     end
 
@@ -265,7 +274,7 @@ module BinData
       copy_type_default(new_value)
     end
 
-    def read_value(source, limits, exact)
+    def read_value(source, limits, exact, &block)
       if source.is_a?(Reader)
         raise ArgumentError, 'an existing Reader already owns its limits' unless limits.empty?
         reader, context = source, source.context
@@ -273,22 +282,39 @@ module BinData
         context = Context.new(limits)
         reader = Reader.new(source, context)
       end
-      # Neither get/set storage nor the old scalar value is changed until the
-      # entire read (including exactness and assertions) has succeeded.
-      candidate = self.class.new(@descriptor.parameters).__bind(parent, index)
-      candidate.__send__(:with_scalar_layout, reader) do
-        candidate.__with_primitive_context(context) do
-          Layout.align_field(candidate, candidate.descriptor, reader, candidate.__layout_origin_bit, false)
-          decoded = candidate.__primitive_read(reader, context)
-          if exact && reader.offset != source.bytesize
-            raise DecodeError, 'trailing bytes after primitive'
+      # Keep old hook state as well as private wire fields. A callback sees the
+      # original receiver with the staged result; any failure restores it.
+      previous = {}
+      instance_variables.each { |name| previous[name] = instance_variable_get(name) }
+      success = false
+      candidate = new.__bind(parent, index)
+      begin
+        with_scalar_layout(reader) do
+          __with_primitive_context(context) do
+            DeferredIO.with_operation(self, reader, :read) do
+              candidate.__send__(:with_scalar_layout, reader) do
+                candidate.__send__(:with_scalar_context, context) do
+                  Layout.align_field(candidate, candidate.descriptor, reader, candidate.__layout_origin_bit, false)
+                  candidate.__primitive_accept_value(candidate.__primitive_read(reader, context))
+                end
+              end
+              __primitive_adopt(candidate)
+              block.call(self) if block
+            end
+            if exact && reader.offset != source.bytesize
+              raise DecodeError, 'trailing bytes after primitive'
+            end
+            @descriptor.check_value(self, @value, DecodeError)
           end
-          candidate.__primitive_accept_value(decoded)
-          candidate.descriptor.check_value(candidate, decoded, DecodeError)
+        end
+        success = true
+        self
+      ensure
+        unless success
+          instance_variables.each { |name| remove_instance_variable(name) unless previous.key?(name) }
+          previous.each { |name, value| instance_variable_set(name, value) }
         end
       end
-      __primitive_adopt(candidate)
-      self
     end
 
     def sensible_default; raise NotImplementedError, 'implement sensible_default'; end
@@ -301,8 +327,8 @@ module BinData
   class PrimitiveStorage < Record
     attr_accessor :primitive_owner
 
-    def evaluate_parameter(expression)
-      @primitive_owner ? @primitive_owner.evaluate_parameter(expression) : super
+    def evaluate_parameter(expression, overrides = nil)
+      @primitive_owner ? @primitive_owner.evaluate_parameter(expression, overrides) : super
     end
 
     def type_context
@@ -333,6 +359,10 @@ module BinData
         return @storage_class if @storage_class
         base = superclass.respond_to?(:storage_class) ? superclass.storage_class : PrimitiveStorage
         @storage_class = Class.new(base)
+        @storage_class.__set_type_namespace(type_namespace)
+        @storage_class.search_namespace(*search_namespace)
+        @storage_class.search_prefix(*search_prefix)
+        @storage_class
       end
 
       def fields; storage_class.fields; end
@@ -364,6 +394,10 @@ module BinData
       alias default_parameter default_parameters
 
       def field(type, name = nil, options = {}, &block)
+        if storage_class.fields.empty?
+          storage_class.search_namespace(*search_namespace)
+          storage_class.search_prefix(*search_prefix)
+        end
         if name.is_a?(::Hash)
           raise ArgumentError, 'unnamed primitive field options supplied twice' unless options.empty?
           name, options = nil, name
@@ -376,16 +410,16 @@ module BinData
         result
       end
 
-      def skip(name = nil, options = {}); field(:skip, name, options); end
+      def skip(name = nil, options = {}, &block); field(:skip, name, options, &block); end
 
       def method_missing(name, *args, &block)
-        return super unless BinData.known_type?(name)
+        return super unless BinData.known_type?(name, type_resolution_defaults)
         raise ArgumentError, 'primitive field expects an optional name and options' if args.length > 2
         field(name, args[0], args[1] || {}, &block)
       end
 
       def respond_to_missing?(name, include_private = false)
-        BinData.known_type?(name) || super
+        BinData.known_type?(name, type_resolution_defaults) || super
       end
 
       private
@@ -396,13 +430,8 @@ module BinData
       end
     end
 
-    def clear
-      @primitive_storage = nil
-      super
-    end
-
-    def evaluate_parameter(expression)
-      if expression.is_a?(Symbol) && self.class.fields.any? { |field| field.name == expression }
+    def evaluate_parameter(expression, overrides = nil)
+      if !overrides && expression.is_a?(Symbol) && self.class.fields.any? { |field| field.name == expression }
         __primitive_storage[expression]
       else
         super
@@ -436,6 +465,11 @@ module BinData
     end
 
     private
+
+    def initialize_instance
+      super
+      @primitive_storage = nil
+    end
 
     def __primitive_storage
       return @primitive_storage if @primitive_storage

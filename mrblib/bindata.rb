@@ -9,13 +9,21 @@ module BinData
   class TruncatedError < DecodeError; end
   class EncodeError < Error; end
   class LimitError < Error; end
+  class Base; end
 
   DEFAULT_LIMITS = {
     :max_bytes => 16 * 1024 * 1024,
     :max_array_length => 65_536,
     :max_total_elements => 100_000,
     :max_depth => 64,
-    :max_seeks => 65_536
+    :max_seeks => 65_536,
+    :max_output_extent => 16 * 1024 * 1024,
+    :max_deferred_tasks => 4096,
+    :max_scan_bytes => 16 * 1024 * 1024,
+    :max_transform_encoded_bytes => 16 * 1024 * 1024,
+    :max_transform_decoded_bytes => 16 * 1024 * 1024,
+    :max_transform_work => 64 * 1024 * 1024,
+    :max_transform_ratio => 256
   }.freeze
 
   # Fields name an immutable, reusable type descriptor. Instances own all values.
@@ -36,8 +44,25 @@ module BinData
     def type; @descriptor.type; end
   end
 
-  class Record
+  class Record < Base
     class << self
+      def new(*args, &block)
+        return super(*args, &block) unless abstract_endian_schema?
+        raise ArgumentError, 'record expects values and optional parameters' if args.length > 2
+        values, parameters = args[0] || {}, args[1] || {}
+        unless values.is_a?(::Hash) && parameters.is_a?(::Hash)
+          raise ArgumentError, 'record values and parameters must be Hashes'
+        end
+        if values.key?(:endian) && parameters.key?(:endian) && values[:endian] != parameters[:endian]
+          raise SchemaError, 'conflicting endian parameters'
+        end
+        order = parameters.key?(:endian) ? parameters[:endian] : values[:endian]
+        values, parameters = values.dup, parameters.dup
+        values.delete(:endian)
+        parameters.delete(:endian)
+        endian_variant(order).new(values, parameters, &block)
+      end
+
       def fields
         unless @fields
           if superclass.respond_to?(:fields)
@@ -53,8 +78,26 @@ module BinData
 
       def endian(order = nil)
         if order
-          raise SchemaError, 'schema is already in use' if @schema_locked
-          raise SchemaError, 'endian must be :little or :big' unless [:little, :big].include?(order)
+          __schema_mutable!
+          unless [:little, :big, :big_and_little].include?(order)
+            raise SchemaError, 'endian must be :little, :big, or :big_and_little'
+          end
+          if @endian_variant_origin && order != @endian
+            raise SchemaError, 'a generated endian variant has a fixed byte order'
+          end
+          if abstract_endian_schema? && order != :big_and_little
+            raise SchemaError, 'a dual endian schema cannot change its declaration mode'
+          end
+          if order == :big_and_little
+            if @own_field_count && @own_field_count > 0
+              raise SchemaError, 'big_and_little must precede field declarations'
+            end
+            @endian = order
+            @fields = []
+            BinData.unregister_type_class(self)
+            __ensure_endian_variants
+            return order
+          end
           @endian = order
         elsif @endian
           @endian
@@ -63,13 +106,122 @@ module BinData
         end
       end
 
+      def abstract_endian_schema?; @endian == :big_and_little; end
+
+      def endian_variant(order)
+        raise @endian_variant_error if @endian_variant_error
+        unless order == :big || order == :little
+          raise SchemaError, 'a dual endian schema requires endian: :big or :little'
+        end
+        return self if !abstract_endian_schema? && endian == order
+        raise SchemaError, 'this schema does not define endian variants' unless abstract_endian_schema?
+        __ensure_endian_variants
+        @endian_variants[order]
+      end
+
+      def __inherit_endian_schema(subclass)
+        return unless abstract_endian_schema? && !@creating_endian_variants
+        subclass.instance_variable_set(:@endian, :big_and_little)
+        subclass.instance_variable_set(:@fields, [])
+        BinData.unregister_type_class(subclass)
+        subclass.__ensure_endian_variants
+      end
+
+      def __ensure_endian_variants
+        if @endian_variants
+          __publish_endian_variants
+          return @endian_variants
+        end
+        @creating_endian_variants = true
+        variants = {}
+        begin
+          [:big, :little].each do |order|
+            base = superclass
+            if base.respond_to?(:abstract_endian_schema?) && base.abstract_endian_schema?
+              base = base.endian_variant(order)
+            end
+            inherited = []
+            if base.respond_to?(:fields)
+              base.finalize_schema
+              inherited = base.fields.dup
+            end
+            variant = Class.new(self)
+            variant.instance_variable_set(:@endian, order)
+            variant.instance_variable_set(:@endian_variant_origin, self)
+            variant.instance_variable_set(:@fields, inherited)
+            inherited.each do |field|
+              if field.name
+                variant.__send__(:define_method, field.name) { get_field(field) }
+                variant.__send__(:define_method, "#{field.name}=") { |value| set_field(field, value) }
+              end
+            end
+            variants[order] = variant
+          end
+        ensure
+          @creating_endian_variants = false
+        end
+        @endian_variants = variants.freeze
+        __publish_endian_variants
+        @endian_variants
+      end
+
+      def __publish_endian_variants
+        return if @endian_variant_error
+        return unless abstract_endian_schema? && @endian_variants && name && !name.empty?
+        parts = name.split('::')
+        basename, namespace = parts.pop, Object
+        parts.each { |part| namespace = namespace.const_get(part) }
+        names = { :big => "#{basename}Be", :little => "#{basename}Le" }
+        names.each do |order, variant_name|
+          if namespace.const_defined?(variant_name, false) && !namespace.const_get(variant_name).equal?(@endian_variants[order])
+            raise SchemaError, "endian variant #{variant_name} is already defined"
+          end
+          full = (parts + [variant_name]).join('::')
+          RegisteredClasses.validate_registration('', full, @endian_variants[order])
+        end
+        names.each do |order, variant_name|
+          namespace.const_set(variant_name, @endian_variants[order]) unless namespace.const_defined?(variant_name, false)
+          BinData.register_type_class(@endian_variants[order])
+        end
+      rescue SchemaError => error
+        @endian_variant_error = error
+        raise error
+      end
+
+      def type_resolution_defaults
+        super.merge(:endian => endian, :overflow => overflow)
+      end
+
+      def __schema_mutable!
+        raise SchemaError, 'schema is already in use' if @schema_locked || @parameters_locked
+      end
+
       def add_field(field)
-        raise SchemaError, 'schema is already in use' if @schema_locked
+        __schema_mutable!
+        if abstract_endian_schema?
+          __ensure_endian_variants
+          @endian_variants.each_value { |variant| variant.__validate_field(field) }
+          @endian_variants.each_value { |variant| variant.add_field(field) }
+          return field
+        end
+        __validate_field(field)
         name = field.name
         if name.nil?
           fields << field
+          @own_field_count = (@own_field_count || 0) + 1
           return field
         end
+        fields << field
+        @own_field_count = (@own_field_count || 0) + 1
+        define_method(name) { get_field(field) }
+        define_method("#{name}=") { |value| set_field(field, value) }
+        field
+      end
+
+      def __validate_field(field)
+        __schema_mutable!
+        name = field.name
+        return field if name.nil?
         valid = name.is_a?(Symbol) && !name.to_s.empty?
         if valid
           name.to_s.bytes.each_with_index do |byte, index|
@@ -84,15 +236,12 @@ module BinData
         if fields.any? { |f| f.name == name } || parameter_names.include?(name) || instance_methods.include?(name) || private_instance_methods.include?(name)
           raise SchemaError, "duplicate or reserved field name #{name}"
         end
-        fields << field
-        define_method(name) { get_field(field) }
-        define_method("#{name}=") { |value| set_field(field, value) }
         field
       end
 
       def overflow(policy = nil)
         if policy
-          raise SchemaError, 'schema is already in use' if @schema_locked
+          __schema_mutable!
           unless [:raise, :wrap, :saturate].include?(policy)
             raise SchemaError, 'overflow must be :raise, :wrap, or :saturate'
           end
@@ -112,9 +261,24 @@ module BinData
           raise ArgumentError, 'unnamed field options supplied twice' unless options.empty?
           name, options = nil, name
         end
-        defaults = {:endian => endian, :overflow => overflow}
+        __schema_mutable!
+        if abstract_endian_schema?
+          __ensure_endian_variants
+          prepared = @endian_variants.map do |order, variant|
+            field = variant.__prepare_field(type, name, options, &block)
+            variant.__validate_field(field)
+            [variant, field]
+          end
+          prepared.each { |entry| entry[0].add_field(entry[1]) }
+          return prepared[0][1]
+        end
+        add_field(__prepare_field(type, name, options, &block))
+      end
+
+      def __prepare_field(type, name, options, &block)
+        defaults = type_resolution_defaults
         type, options = CompoundDSL.prepare(type, options, defaults, &block) if block
-        add_field(Field.new(name, BinData.type(type, options, defaults)))
+        Field.new(name, BinData.type(type, options, defaults))
       end
 
       def integer(name = nil, options = {})
@@ -130,14 +294,16 @@ module BinData
 
       # Declare this entry point explicitly: test harnesses and host programs
       # may already define Kernel#skip, which would bypass method_missing.
-      def skip(name = nil, options = {}); field(:skip, name, options); end
+      def skip(name = nil, options = {}, &block); field(:skip, name, options, &block); end
 
       def record(name = nil, options = {}, &block)
         field(:record, name, options, &block)
       end
 
       def method_missing(name, *args, &block)
-        return super unless BinData.known_type?(name)
+        defaults = type_resolution_defaults
+        defaults = defaults.merge(:endian => :big) if abstract_endian_schema?
+        return super unless BinData.known_type?(name, defaults)
         unless args.length <= 2
           raise ArgumentError, 'typed field expects an optional name and options'
         end
@@ -145,11 +311,13 @@ module BinData
       end
 
       def respond_to_missing?(name, include_private = false)
-        BinData.known_type?(name) || super
+        defaults = type_resolution_defaults
+        defaults = defaults.merge(:endian => :big) if abstract_endian_schema?
+        BinData.known_type?(name, defaults) || super
       end
 
       def hide(*names)
-        raise SchemaError, 'schema is already in use' if @schema_locked
+        __schema_mutable!
         names.each { |name| raise SchemaError, 'hidden field names must be Symbols' unless name.is_a?(Symbol) }
         @hidden_fields = (hidden_fields + names).uniq.freeze
       end
@@ -161,6 +329,13 @@ module BinData
 
       def finalize_schema
         return if @schema_locked
+        if abstract_endian_schema?
+          __ensure_endian_variants
+          @endian_variants.each_value { |variant| variant.finalize_schema }
+          lock_parameters!
+          @schema_locked = true
+          return
+        end
         seen = {}
         names = fields.map { |field| field.name }.select { |name| !name.nil? }
         names.each do |name|
@@ -177,14 +352,14 @@ module BinData
         @schema_locked = true
       end
 
-      def read(source, parameters = {}, limits = nil)
+      def read(source, parameters = {}, limits = nil, &block)
         object, limits = prepare_read(parameters, limits)
-        object.read(source, limits)
+        object.read(source, limits, &block)
       end
 
-      def read_exact(source, parameters = {}, limits = nil)
+      def read_exact(source, parameters = {}, limits = nil, &block)
         object, limits = prepare_read(parameters, limits)
-        object.read_exact(source, limits)
+        object.read_exact(source, limits, &block)
       end
 
       def prepare_read(parameters, limits)
@@ -192,7 +367,7 @@ module BinData
         if limits.nil?
           supplied, limits = {}, {}
           parameters.each do |name, value|
-            if parameter_names.include?(name)
+            if parameter_names.include?(name) || (abstract_endian_schema? && name == :endian)
               supplied[name] = value
             else
               limits[name] = value
@@ -232,9 +407,8 @@ module BinData
         raise SchemaError, "unknown record parameter #{name}" unless self.class.parameter_names.include?(name)
       end
       __initialize_parameters(parameters)
-      @values = {}
-      @evaluating = {}
-      @reading = false
+      initialize_shared_instance
+      initialize_instance
       assign(values)
     end
 
@@ -257,7 +431,7 @@ module BinData
       snapshot_with_context(Context.new({}))
     end
 
-    def read(source, options = {})
+    def read(source, options = {}, &block)
       if source.is_a?(Reader)
         raise ArgumentError, 'an existing Reader already owns its limits' unless options.empty?
         reader, context = source, source.context
@@ -265,42 +439,42 @@ module BinData
         context = Context.new(options)
         reader = Reader.new(source, context)
       end
-      # Decode into a fresh object, so failed reads do not leave a half-updated record.
-      decoded = fresh_record
-      decoded.decode_record(reader, context)
-      @values = decoded.instance_variable_get(:@values)
-      @layout_result = decoded.instance_variable_get(:@layout_result)
-      rebind_values
-      self
+      read_from_cursor(reader, false, &block)
     end
 
-    def read_exact(source, options = {})
+    def read_exact(source, options = {}, &block)
       raise TypeError, 'read_exact requires a String' unless source.is_a?(::String)
       context = Context.new(options)
       reader = Reader.new(source, context)
-      decoded = fresh_record
-      decoded.decode_record(reader, context)
-      raise DecodeError, 'trailing bytes after record' unless reader.offset == source.bytesize
-      @values = decoded.instance_variable_get(:@values)
-      @layout_result = decoded.instance_variable_get(:@layout_result)
-      rebind_values
-      self
+      read_from_cursor(reader, true, &block)
     end
 
-    def to_binary_s(options = {})
+    def to_binary_s(options = {}, &block)
       context = Context.new(options)
       writer = Writer.new(context)
-      encode_record(writer, context)
+      DeferredIO.with_operation(self, writer, :write) do
+        encode_record(writer, context)
+        block.call(self) if block
+      end
       writer.bytes
     end
 
     def num_bytes(options = {})
-      to_binary_s(options).bytesize
+      context = Context.new(options)
+      with_context(context) { checked_num_bytes(do_num_bytes, context) }
     end
 
-    def write(stream, options = {})
+    def write(stream, options = {}, &block)
+      if stream.is_a?(Writer)
+        raise ArgumentError, 'an existing Writer already owns its limits' unless options.empty?
+        DeferredIO.with_operation(self, stream, :write) do
+          encode_record(stream, stream.context)
+          block.call(self) if block
+        end
+        return self
+      end
       raise TypeError, 'write expects a blocking write(bytes) object' unless stream.respond_to?(:write)
-      bytes = to_binary_s(options)
+      bytes = to_binary_s(options, &block)
       offset = 0
       while offset < bytes.bytesize
         count = stream.write(bytes.byteslice(offset, bytes.bytesize - offset))
@@ -309,6 +483,13 @@ module BinData
         end
         offset += count
       end
+      self
+    end
+
+    def write_direct(stream, limits = {}, &block)
+      writer = Writer.new(stream, Context.new(limits))
+      write(writer, &block)
+      writer.align_byte
       self
     end
 
@@ -366,7 +547,11 @@ module BinData
                 Layout.align_field(self, field.descriptor, reader, __layout_origin_bit, false)
                 value, position = reader.capture_position { decode_field(field, reader, context) }
                 @values[field.key] = value
-                @layout_frame[:fields][field.key] = position
+                if value.is_a?(DelayedValue)
+                  value.__layout_target(self, field.key)
+                else
+                  @layout_frame[:fields][field.key] = position
+                end
               else
                 @values.delete(field.key)
                 @skipped_fields[field.key] = true
@@ -375,13 +560,26 @@ module BinData
           ensure
             @reading = false
           end
-          self.class.fields.each do |field|
-            next if @skipped_fields[field.key]
-            field.descriptor.check_value(self, @values[field.key], DecodeError)
+          skipped, validations = @skipped_fields, @type_validations
+          DeferredIO.validate(context) do
+            previous_frame = @layout_frame
+            @layout_frame ||= @layout_result
+            begin
+              checks = lambda do
+                self.class.fields.each do |field|
+                  next if skipped[field.key]
+                  field.descriptor.check_value(self, @values[field.key], DecodeError)
+                end
+                validations.each { |entry| entry[0].check_value(entry[2], entry[1], DecodeError) }
+              end
+              @active_context.equal?(context) ? checks.call : with_context(context, &checks)
+            ensure
+              @layout_frame = previous_frame
+            end
           end
-          @type_validations.each { |entry| entry[0].check_value(entry[2], entry[1], DecodeError) }
           @type_validations = nil
           @skipped_fields = nil
+          @record_assigned = true
         end
       end
       self
@@ -396,7 +594,11 @@ module BinData
             field.descriptor.check_value(self, value, EncodeError)
             Layout.align_field(self, field.descriptor, writer, __layout_origin_bit, true)
             _, position = writer.capture_position { encode_field(field, value, writer, context) }
-            @layout_frame[:fields][field.key] = position
+            if value.is_a?(DelayedValue)
+              value.__layout_target(self, field.key)
+            else
+              @layout_frame[:fields][field.key] = position
+            end
           end
         end
       end
@@ -429,6 +631,31 @@ module BinData
 
     private
 
+    def read_from_cursor(reader, exact, &block)
+      old_values, old_layout, old_assigned = @values, @layout_result, @record_assigned
+      begin
+        DeferredIO.with_operation(self, reader, :read) do
+          decoded = fresh_record
+          decoded.decode_record(reader, reader.context)
+          @values = decoded.instance_variable_get(:@values)
+          @layout_result = decoded.instance_variable_get(:@layout_result)
+          rebind_values
+          @record_assigned = true
+          block.call(self) if block
+        end
+        raise DecodeError, 'trailing bytes after record' if exact && reader.remaining != 0
+      rescue StandardError => error
+        @values, @layout_result, @record_assigned = old_values, old_layout, old_assigned
+        raise error
+      end
+      self
+    end
+
+    def set_deferred_field_position(key, bit_position)
+      frame = @layout_frame || @layout_result
+      frame[:fields][key] = bit_position if frame
+    end
+
     def layout_frame
       return @layout_frame if @layout_frame
       ancestor = active_ancestor_layout
@@ -451,6 +678,7 @@ module BinData
     def active_ancestor_layout
       owner = @parent
       while owner
+        return nil if owner.class.method_defined?(:__layout_boundary?) && owner.__layout_boundary?
         frame = owner.instance_variable_get(:@layout_frame) if owner.is_a?(Record)
         return frame if frame
         owner = owner.respond_to?(:parent) ? owner.parent : nil
@@ -485,6 +713,7 @@ module BinData
       begin
         result = yield
         restorations << [self, @layout_result] if restorations
+        DeferredIO.track_layout(cursor.context, self, @layout_result)
         @layout_result = frame
         result
       ensure
@@ -505,14 +734,16 @@ module BinData
     end
 
     def fresh_record
-      result = self.class.parameter_names.empty? ? self.class.new : self.class.new({}, @parameter_inputs)
+      result = new(nil, @parent)
       result.__bind(@parent, @index)
     end
 
     def rebind_values
+      context = @active_context ? Context.new(@active_context.limits) : nil
       self.class.fields.each do |field|
         next unless @values.key?(field.key)
-        @values[field.key] = field.descriptor.normalize_cached(@values[field.key], self)
+        @values[field.key] = field.descriptor.normalize_cached(@values[field.key], self, context)
+        @values[field.key].__layout_target(self, field.key) if @values[field.key].is_a?(DelayedValue)
       end
     end
 
@@ -559,7 +790,7 @@ module BinData
     end
 
     def evaluate(expression)
-      expression.is_a?(Proc) ? instance_exec(&expression) : expression
+      Expressions.callable?(expression) ? Expressions.evaluate(expression, self) : expression
     end
 
     def length_for(field, key, error_class = DecodeError)
@@ -572,10 +803,11 @@ module BinData
     end
 
     def get_field(field, raw = false)
-      computed = !@reading && field.descriptor.computed?
+      computed = !@reading && !@deferred_reading && field.descriptor.computed?
       if !computed && @values.key?(field.key)
         value = @values[field.key]
-        value = field.descriptor.normalize_cached(value, self)
+        validation = @active_context ? Context.new(@active_context.limits) : nil
+        value = field.descriptor.normalize_cached(value, self, validation)
         @values[field.key] = value
         return raw ? value : field.descriptor.expose(value, self)
       end
@@ -605,6 +837,8 @@ module BinData
     def set_field(field, value)
       raise ArgumentError, "computed field #{field.name} is read-only" if field.descriptor.computed?
       @values[field.key] = field.descriptor.assign(@values[field.key], value, self)
+      @record_assigned = true
+      @values[field.key]
     end
 
     def coerce(field, value)
@@ -617,7 +851,7 @@ module BinData
       comparison = if value.is_a?(::Array) || value.is_a?(::Hash)
         Context.new(type_context.limits)
       end
-      valid = expected.is_a?(Proc) ? instance_exec(value, &expected) : Codec.values_equal?(value, expected, comparison)
+      valid = Expressions.callable?(expected) ? Expressions.evaluate(expected, self, value) : Codec.values_equal?(value, expected, comparison)
       raise error_class, "assertion failed for #{field.name}" unless valid
     end
 
@@ -652,7 +886,7 @@ module BinData
 
     public
 
-    def evaluate_parameter(expression)
+    def evaluate_parameter(expression, overrides = nil)
       super
     end
 
@@ -682,7 +916,7 @@ module BinData
       if @reading
         @type_validations << [descriptor, value, scope]
       else
-        descriptor.check_value(scope, value, DecodeError)
+        DeferredIO.validate(type_context) { descriptor.check_value(scope, value, DecodeError) }
       end
     end
   end

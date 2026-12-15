@@ -14,29 +14,29 @@ complete the linked issue.
 
 | Area / issue | Current implementation | Remaining upstream surface or difference |
 | --- | --- | --- |
-| Descriptors, registry, parameters [#2](https://github.com/ChickenParts/mruby-bindata/issues/2) | **Partial:** reusable immutable descriptors; explicit `register`; classes, symbols, descriptors and `[type, options]`; inherited mandatory/optional/default parameters; lazy field/method/parent resolution and array index context | Automatic names and namespace/prefix lookup remain. Unknown options require declarations; Method/UnboundMethod callables and mutually exclusive parameter declarations are outside the current parameter API. [registry][registry], [parameters][params], [lazy evaluation][lazy] |
+| Descriptors, registry, parameters [#2](https://github.com/ChickenParts/mruby-bindata/issues/2) | **Implemented bounded feature scope:** immutable descriptors, class/prototype types, automatic underscored names, namespace/prefix lookup, inherited mandatory/optional/default/exclusive parameters, Proc/Method/UnboundMethod evaluation and parent/index scopes | Unknown options require declarations. Normalized collisions and ambiguous prefix matches fail explicitly; unbound methods use the nearest compatible scope. [registry][registry], [parameters][params], [lazy evaluation][lazy], [local contract](registry_and_parameters.md) |
 | Byte integers [#3](https://github.com/ChickenParts/mruby-bindata/issues/3) | **Implemented bounded API; naming differences remain:** every byte width from 8 through 128 has named fields/classes; generic `integer`, `Uint`, `Int`; `:raise`, `:saturate`, `:wrap` | Generic widths are positive multiples of 8, capped at 65,536 bits. Upstream creates named classes for any positive multiple of 8 and clamps; generic `Uint` is a local extension. See normalization timing below. [integers][ints] |
 | Bitfields [#4](https://github.com/ChickenParts/mruby-bindata/issues/4) | **Implemented bounded feature scope:** fixed and dynamic signed/unsigned bitfields; both bit orders; packing across fields, arrays and nested records; standalone classes; shared bounded bit cursors | Widths are bounded to 1..65,536. Explicit overflow policies, signed one-bit values and `be` aliases are local extensions. One mixed-order `num_bytes` difference is checked explicitly below. [bits][bits], [local bit contract](bitfields.md) |
-| Standalone values/custom primitives [#5](https://github.com/ChickenParts/mruby-bindata/issues/5) | **Partial:** standalone integer/string/bit/array/layout values; record-backed `Primitive#get/#set`; `BasePrimitive` read/write/default hooks; declared parameters and bounded cursor adapters | Prototype cloning via instance `new`, the complete upstream Base/plugin/initialization API, and custom sizing hooks remain. Current `num_bytes` uses serialization. [base][base], [primitive base][base_primitive], [custom primitive][primitive], [local primitive contract](primitives.md) |
-| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | **Mostly implemented:** recursive fixed, predicate, EOF and default-empty modes; standalone `Array`; compact `Uint8Array`; indexed access, insertion/removal/iteration/resizing; compound elements and predicate/index context | Slice assignment and count-taking `pop`/`shift` remain. Fixed writes are strict unless explicitly relaxed; EOF partial elements fail; sentinel writes validate termination; byte fields expose a compact proxy. See policies below, [arrays][arrays], [byte arrays][uint8_array], [local modes](arrays.md), and [collections](array-values.md). |
-| Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | **Partial:** inherited Record schemas, standalone/inline Struct, named/unnamed fields, inline array/buffer blocks, reusable nested types and mixed explicit endian fields | Upstream `endian :big_and_little` class generation remains. Namespace lookup is tracked with #2. [DSL][dsl], [struct][struct], [local compound contract](compounds.md) |
+| Standalone values/custom primitives [#5](https://github.com/ChickenParts/mruby-bindata/issues/5) | **Implemented feature scope:** standalone values/wrappers, Primitive get/set, BasePrimitive read/write/default hooks, shared/per-instance initialization, prototype `new`, Base helpers and custom sizing | Upstream plugin/argument-processor internals are replaced by descriptors. Ordinary scalar record fields retain Ruby values. Floats follow #13; complete reflection follows #15. [base][base], [primitive base][base_primitive], [custom primitive][primitive], [local lifecycle](primitives.md) |
+| Arrays [#6](https://github.com/ChickenParts/mruby-bindata/issues/6) | **Implemented bounded feature scope:** recursive read modes, standalone Array/Uint8Array, indexed/slice assignment, insertion/removal/iteration/resizing and count-taking pop/shift, with cached compounds and parent/index scopes | Fixed writes are strict unless explicitly relaxed; EOF partial elements fail; sentinel writes validate termination; byte fields expose a compact proxy. General typed-array slicing is an additional local API. [arrays][arrays], [byte arrays][uint8_array], [local modes](arrays.md), [collections](array-values.md) |
+| Compound declarations [#7](https://github.com/ChickenParts/mruby-bindata/issues/7) | **Implemented feature scope:** inherited Record schemas, standalone/inline Struct, named/unnamed fields, nested blocks, reusable types, mixed explicit endian fields and generated big_and_little variants | Abstract templates require an endian for construction; variants lock independent schemas and use the shared registry. [DSL][dsl], [struct][struct], [local compound contract](compounds.md), [variants](registry_and_parameters.md) |
 | Conditional/alternative fields [#8](https://github.com/ChickenParts/mruby-bindata/issues/8) | **Implemented feature scope:** keyed/sparse Choice alternatives, explicit fallback, cached branch state, `copy_on_change`, standalone/reusable choices, `onlyif`, Virtual and hidden fields | Record fields expose selected Ruby values or Records. Choice array elements retain choice objects; snapshots detach their selected values. Choice keys are restricted to Integers, Strings, booleans and `:default`. Record-level field offsets are available under #9. [choice][choice], [struct][struct], [virtual][virtual], [local compound contract](compounds.md) |
 | Layout and alignment [#9](https://github.com/ChickenParts/mruby-bindata/issues/9) | **Implemented feature scope:** Skip lengths and forward absolute/relative targets, `Align`, field `byte_align`, `ResumeByteAlignment`, fill/verification, and actual record/field byte/bit offsets | Relative targets, configurable padding, `Align`, and record-level position methods are local additions. Padding must exist physically; position snapshots need refreshing after in-place mutation. `Skip until_valid` belongs to #11. [alignment][alignment], [skip][skip], [local layout contract](layout.md) |
-| Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | **Partial:** shared budgets, nested byte regions, bounded seek capability, `buffer`, `rest`, `count_bytes_remaining` record fields, bit cursors, bounded EOF lookahead and custom primitive adapters | Direct streaming output, upstream Buffer/Rest/CountBytesRemaining standalone classes and wrapper APIs, and transformation integration remain. Exact buffer completion is the local default; overflow is always rejected. [buffer][buffer], [rest][rest], [remaining bytes][remaining], [I/O][io] |
-| Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | **Missing format-level API** | DelayedIO, `read_now!`/`write_now!`, automatic delayed operations and `Skip until_valid`. Cursor seeking alone does not provide these. [delayed I/O][delayed], [skip][skip] |
-| Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | **Missing** | Section transform factories and the `IO::Transform` lifecycle. [section][section], [I/O][io] |
+| Bounded I/O [#10](https://github.com/ChickenParts/mruby-bindata/issues/10) | **Implemented bounded feature scope:** shared byte/bit regions, short input/output, seekable direct output, buffered output, standalone Buffer/Rest/CountBytesRemaining and custom primitive adapters | Exact buffer completion is the local default; overflow is rejected. Rest and remaining counts require a known bound. Direct output cannot roll back accepted writes. [buffer][buffer], [rest][rest], [remaining bytes][remaining], [local I/O](io.md) |
+| Random access [#11](https://github.com/ChickenParts/mruby-bindata/issues/11) | **Implemented bounded feature scope:** DelayedIO, explicit and automatic passes, forward/backward references, overlap/cycle policy, absolute offsets and Skip until_valid/pattern scanning | Delayed reads and scans require bounded seekable input. Explicit passes restore continuation positions; completed operations advance to the furthest payload. [delayed I/O][delayed], [skip][skip], [local delayed contract](delayed-io.md), [scans](scanning.md) |
+| Sections/transforms [#12](https://github.com/ChickenParts/mruby-bindata/issues/12) | **Implemented bounded feature scope:** Section fields/values and factories, IO::Transform lifecycle, identity/XOR, nested logical streams, encoded size measurements and encoded/decoded/ratio/work budgets | Length-changing input needs an encoded bound. Decoded writes are staged under limits. External providers follow #16. [section][section], [I/O][io], [local sections](sections.md) |
 | Floating point [#13](https://github.com/ChickenParts/mruby-bindata/issues/13) | **Missing** | `FloatLe`/`FloatBe` (32 bits), `DoubleLe`/`DoubleBe` (64 bits), special-value and build capability contract. [floats][floats] |
 | Strings/assertions [#14](https://github.com/ChickenParts/mruby-bindata/issues/14) | **Partial with deliberate differences:** exact binary strings, required NUL terminators, initial/computed values, assertions | Padding/trimming/truncation options, `asserted_value`, upstream callable assertion semantics; see the compatibility contract. [strings][strings], [Stringz][stringz], [primitive base][base_primitive] |
-| Inspection/tracing [#15](https://github.com/ChickenParts/mruby-bindata/issues/15) | **Partial:** detached snapshots, schema descriptors, parent/index context, actual record/field byte/bit positions, `measure_layout!`, and encoded byte size | Typed record-field objects, debug names, complete reflection and trace APIs remain. Named scalar record getters return ordinary Ruby values; positions are queried through the record. [base][base], [struct][struct], [trace][trace], [local positions](layout.md) |
-| Transform adapters [#16](https://github.com/ChickenParts/mruby-bindata/issues/16) | **Missing** | Upstream Zlib, Zstd, LZ4, Lzma, XZ, Brotli and Xor adapters. [transform directory][transforms] |
-| Inventory/differential suite [#17](https://github.com/ChickenParts/mruby-bindata/issues/17) | **Partial:** this map and 333 separate-process differential fixtures for the implemented common subset, including arrays and layout | Feature-by-feature malformed-input, state-transition and oracle coverage remains necessary as the preceding areas are added. Deliberate strict rejection policies are checked by local suites. |
+| Inspection/tracing [#15](https://github.com/ChickenParts/mruby-bindata/issues/15) | **Partial:** detached snapshots, schema descriptors, parent/index context, actual field positions, measure_layout!, debug names, to_hex/pretty_print and encoded/custom sizes | Complete typed record-field reflection and trace APIs remain. Named scalar getters return ordinary Ruby values; positions are queried through the record. [base][base], [struct][struct], [trace][trace], [local positions](layout.md) |
+| Transform adapters [#16](https://github.com/ChickenParts/mruby-bindata/issues/16) | **Partial:** generic lifecycle, identity and XOR | Optional Zlib, Zstd, LZ4, Lzma, XZ and Brotli providers remain. [transform directory][transforms], [local sections](sections.md) |
+| Inventory/differential suite [#17](https://github.com/ChickenParts/mruby-bindata/issues/17) | **Partial:** this map and 397 separate-process differential fixtures for the implemented common subset, including arrays and layout | Feature-by-feature malformed-input, state-transition and oracle coverage remains necessary as the preceding areas are added. Deliberate strict rejection policies are checked by local suites. |
 | C record generation [#18](https://github.com/ChickenParts/mruby-bindata/issues/18) | **Missing** | Project extension, not upstream BinData parity. Existing portable C integer/cursor helpers do not constitute a schema-to-C generator. |
 
 Performance [#20](https://github.com/ChickenParts/mruby-bindata/issues/20), small
 builds [#21](https://github.com/ChickenParts/mruby-bindata/issues/21), and API
 stabilization [#22](https://github.com/ChickenParts/mruby-bindata/issues/22) remain
 separate validation and release work. `num_bytes` currently serializes into a
-bounded temporary buffer.
+bounded temporary buffer unless a custom sizing hook is supplied.
 
 ## Integer normalization and constructor semantics
 
@@ -63,8 +63,8 @@ Upstream constructor arguments are an optional value, an optional parameter
 Hash, and an optional parent data object, in that order. `new(nil)` and
 `new(false)` skip assignment because Base checks the value's truthiness. Local
 scalar constructors accept a value and optional options Hash, or an options
-Hash alone, with optional parent binding; invalid nil/false integer values are
-rejected. An explicit value
+Hash alone, with optional parent binding. Constructor nil leaves the default;
+false integer input and explicit `assign(nil)` are rejected. An explicit value
 takes precedence over `initial_value` until `clear`. Upstream computed values
 ignore assignment; local computed values reject it. Record construction is
 hash assignment, not one positional argument per field. [Base arguments][base]
@@ -81,8 +81,9 @@ class; this implementation rejects a conflicting option. [Integer factory][ints]
 Upstream automatically registers underscored class names, preserves namespace
 information, searches built-in types first and supports namespace/prefix search
 options. Re-registering a different class at the same name warns and replaces
-the registration. Local registration is explicit and rejects a conflicting
-registration or replacement of a built-in. [Registry][registry] and [Base][base].
+the registration. Local automatic and explicit registration reject a conflicting
+normalized name or replacement of a built-in. Namespace/prefix resolution is
+deterministic and reports ambiguity. [Registry][registry] and [Base][base].
 
 Upstream mandatory, optional, default and mutually exclusive parameter sets
 are inherited as independent collections. Unknown parameter keys can supply
@@ -101,12 +102,12 @@ declared defaults evaluate in the child scope. Missing mandatory parameters,
 unresolved references and evaluation cycles fail explicitly, and schema
 declarations lock once used.
 
-This does not reproduce every upstream parameter rule. Custom option names
-must be declared, only Proc expressions are called automatically, and the
-mutually exclusive parameter declaration API remains absent. Nil is not
-rejected globally: the descriptor or custom codec validates the value required
-by its parameter. Automatic class-name registration and namespace/prefix
-search remain unfinished.
+Custom option names must be declared. Proc, Method and UnboundMethod expressions
+and mutually exclusive parameter declarations are implemented. A bound method
+retains its receiver; an unbound method binds to the nearest compatible scope.
+Nil is not rejected globally: the descriptor or custom codec validates the
+value required by its parameter. See [the local registry and parameter
+contract](registry_and_parameters.md) for search order and override semantics.
 
 ## Bit packing and compound state
 
@@ -120,8 +121,8 @@ See the [bitfield contract](bitfields.md) and upstream [bit types][bits] and
 
 Inline structs, standalone Struct schemas and array/buffer declaration blocks
 use the same immutable descriptors as named records. Explicit `be`/`le` fields
-can be mixed within one schema; automatic `big_and_little` class generation is
-still pending. Choice alternatives may be scalar, custom or compound types.
+can be mixed within one schema; `big_and_little` generates independent Be/Le
+variants, including matching inherited variants. Choice alternatives may be scalar, custom or compound types.
 Changing the discriminator selects an independent cached branch by default;
 `copy_on_change` instead copies the active value through the destination type's
 normalization rules. Unknown selections require an explicit `:default` branch.
@@ -182,8 +183,9 @@ always starts at a whole-byte boundary. [Uint8Array][uint8_array] and
 Standalone `Array` and `Uint8Array` provide indexed assignment, insertion,
 removal, iteration and explicit resizing. General arrays retain existing
 Choice caches when collection mutations rebind child indices. Slice assignment
-and count-taking `pop`/`shift` remain unfinished collection work under #6; this
-inventory does not claim the entire Ruby Array or upstream object API.
+and count-taking `pop`/`shift` check bounds and normalize replacements before
+committing mutation. This inventory does not claim the entire Ruby Array or
+upstream object API.
 
 ## Layout and field positions
 
@@ -204,8 +206,9 @@ conditional fields. They are queried through the containing Record because
 ordinary scalar getters remain Ruby values. After in-place mutations, serialize
 or call `measure_layout!` to refresh stored positions. See [layout](layout.md).
 
-This implements the scope of #9. `Skip until_valid`, delayed read/write hooks,
-automatic random access and transformation sections remain in #11/#12.
+This implements the scope of #9. Bounded `Skip until_valid`, delayed passes and
+transformation sections extend it under the completed #11/#12 feature scopes;
+see [scanning](scanning.md), [delayed I/O](delayed-io.md) and [sections](sections.md).
 
 ## Bounded I/O differences
 
@@ -247,9 +250,10 @@ directory. The runner checks the upstream version in either mode; when using a
 source checkout, the caller is responsible for checking its commit. The script
 never loads the upstream implementation into mruby.
 
-The current **333 differential cases** combine the existing byte-integer,
+The current **397 differential cases** combine the existing byte-integer,
 string, record and lifecycle fixtures with `tools/upstream_features.rb` and
-`tools/upstream_array_layout.rb`.
+`tools/upstream_array_layout.rb`, plus dedicated registry/endian, lifecycle,
+delayed I/O, scanning and section helpers.
 The expanded set covers signed/unsigned bit widths through selected 257-bit
 cases, both bit orders, cross-byte and dynamic packing, inline mixed-endian
 structs, choice alternatives and copying, conditional/hidden/virtual fields,

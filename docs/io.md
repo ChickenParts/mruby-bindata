@@ -7,9 +7,9 @@ rewriting bytes cannot reset an operation's resource limits.
 
 The cursor accepts caller-owned strings or blocking read streams. It does not
 open or close files or require a socket library. Explicit EOF-array schemas can
-read unknown-size streams under shared byte/element limits. `Writer` currently
-builds an in-memory result; `Record#write` handles
-partial writes to a blocking output stream.
+read unknown-size streams under shared byte/element limits. `Writer` can build
+an in-memory result or emit directly to a caller-owned blocking stream.
+`Record#write` buffers by default; `write_direct` opts into incremental output.
 
 ## Reading
 
@@ -187,6 +187,60 @@ only see and overwrite bytes inside its own bounds. A writer never fills an
 arbitrarily large gap as a side effect of a seek. To reserve space, explicitly
 write bounded padding or use a region with `:exact => false`.
 
+## Direct output streams
+
+Pass the destination before the Context to create a direct writer:
+
+```ruby
+context = BinData::Context.new(:max_bytes => 1024,
+                               :max_output_extent => 512)
+writer = BinData::Writer.new(stream, context)
+record.write(writer)
+writer.align_byte
+# Or use record.write_direct(stream, limits), which finishes the partial byte.
+```
+
+The stream must provide blocking `write(bytes)` returning a positive byte count
+no larger than the supplied String. Short writes are completed in a loop. A
+usable `pos` and `seek` enable backpatching within initialized output. The
+initial stream position is offset zero for this writer; prefixes before that
+position remain outside its address space. Existing file contents after that
+origin are not assumed to have been initialized by the writer.
+
+Direct output retains at most one pending packed byte. Adjacent standalone bit
+values can share that byte when written through the same writer. Byte I/O,
+explicit alignment, region completion and seeks flush it. `close` aborts any
+unwritten partial byte; it does not close the stream. Its reserved byte remains
+charged against the work budget. `bytes` raises `CapabilityError` because the
+complete output is not retained in memory; `extent` remains available.
+
+Bounds are checked before output begins for each write. Successful short-write
+chunks advance the confirmed cursor and shared counters. Stream exceptions or
+invalid write counts poison the sink so subsequent writes fail explicitly.
+An exception cannot roll back output already accepted by the caller's stream.
+Delayed passes use the same sink and budgets, including gap padding and
+overwrites; see [delayed I/O](delayed-io.md).
+
+## Standalone bounded values
+
+`BinData::Buffer`, `BinData::Rest` and `BinData::CountBytesRemaining` use the same
+descriptors as their record declarations. Buffer subclasses may contain inline
+fields and inherited parameters. For example:
+
+```ruby
+buffer = BinData::Buffer.new(4660, :type => :uint16le, :length => 2)
+buffer.to_binary_s # => "\x34\x12"
+buffer.num_bytes  # => 2 (declared region size)
+buffer.raw_num_bytes # => 2 (child's encoded size)
+BinData::Rest.read("a\0b").snapshot # => "a\0b"
+BinData::CountBytesRemaining.read('abc').snapshot # => 3
+```
+
+Rest and remaining-byte counts require a known input bound. CountBytesRemaining
+occupies zero wire bytes. Buffer output retains strict exactness by default;
+`:exact => false` explicitly pads the remaining region. A size query reports
+the declared Buffer length but does not relax actual serialization validation.
+
 ## Resource accounting
 
 All cursors and descendants share their context. Its limits are fixed at
@@ -198,6 +252,9 @@ construction.
 | `context.bytes` | Bytes consumed so far by those operations. |
 | `max_seeks` | Maximum nontrivial seeks, default 65,536. No-op seeks do not spend this budget. Failed underlying seek attempts still do. |
 | `context.seeks` | Seek attempts charged so far. |
+| `max_output_extent` | Greatest initialized output endpoint, default 16 MiB, independently of cumulative overwrite work. |
+| `max_deferred_tasks` | Maximum registered/repeated deferred passes, default 4,096. |
+| `max_scan_bytes` | Maximum candidate positions examined by scans, default 16 MiB. |
 | `max_depth` | Maximum nested cursor-region depth. This cap is checked separately from record traversal depth and applies even to zero-length regions. |
 | `context.remaining_elements` | Unspent shared array-element budget for bounded lazy value construction. |
 

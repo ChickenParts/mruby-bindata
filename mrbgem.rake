@@ -9,4 +9,5 @@ MRuby::Gem::Specification.new('mruby-bindata') do |spec|
   spec.add_dependency 'mruby-class-ext'
   spec.add_dependency 'mruby-string-ext'
   spec.add_dependency 'mruby-enum-ext'
+  spec.add_dependency 'mruby-method'
 end

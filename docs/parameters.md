@@ -52,7 +52,9 @@ only operation limits.
 
 ## Supplied expressions and class defaults
 
-An expression can be a literal, a Symbol, or a Proc. It is evaluated when the
+An expression can be a literal, a Symbol, a Proc, a Method or an UnboundMethod.
+See [callable binding rules](registry_and_parameters.md) for bound receivers
+and compatible unbound scopes. It is evaluated when the
 type needs it; a changing parent field is not cached as a stale parameter value.
 
 ```ruby
@@ -119,8 +121,8 @@ outer index through `parent.index`.
 
 Deferred assertions retain the original element scope. An assertion checked
 after the enclosing record finishes decoding therefore still sees the correct
-index. Sentinel-array `element` and `array` variables are not implemented yet;
-they remain part of the array termination work.
+index. Sentinel predicates also expose `element` and the growing `array`
+prefix; see [array read modes](arrays.md).
 
 ## Validation and limits
 
@@ -142,11 +144,13 @@ library-controlled traversal and I/O; they do not sandbox arbitrary Ruby code.
 
 ## Remaining upstream differences
 
-Type registration is still explicit. Automatic underscored names, namespace and
-prefix searches, mutually exclusive parameter declarations, and Method or
-UnboundMethod expressions are not implemented. Record getters and array values
-retain their plain Ruby representation rather than the complete upstream typed
-object graph. See the [compatibility inventory](upstream-inventory.md).
+Automatic names, namespace/prefix lookup, mutually exclusive declarations and
+Method/UnboundMethod expressions are implemented; see [registry and
+parameters](registry_and_parameters.md) for the complete search/evaluation
+contract. Unknown application parameters require declarations and ambiguous
+lookup fails. Ordinary scalar record getters and general arrays retain their
+Ruby representation rather than the complete upstream typed object graph.
+See the [compatibility inventory](upstream-inventory.md).
 
 The parameter names and lazy-evaluation behavior were audited against upstream
 BinData 3.0.1's [parameter declarations](https://github.com/dmendel/bindata/blob/055151897d52e94f8b703d91df3cacd0bdeba7a1/lib/bindata/params.rb)

@@ -14,7 +14,7 @@ behavior.
 
 `initial_length` determines how many defaults to construct and how many
 elements to read. It accepts a nonnegative Integer, a parameter or earlier
-field Symbol, or a Proc:
+field Symbol, or a supported callable:
 
 ```ruby
 class Samples < BinData::Record
@@ -50,7 +50,7 @@ not make the input self-describing.
 
 ## Predicate termination
 
-`read_until` accepts a Proc evaluated after each complete element. The matching
+`read_until` accepts a Proc, Method or UnboundMethod evaluated after each complete element. The matching
 element is included in the result:
 
 ```ruby
@@ -166,6 +166,6 @@ is allowed, because it ends the sequence. Fixed-count arrays may contain
 zero-byte elements because the declared count bounds their work.
 
 `initial_length` and `read_until` are mutually exclusive. `read_until` accepts
-only a Proc or `:eof`; an omitted read mode means the default-empty mode.
+a supported callable or `:eof`; an omitted read mode means the default-empty mode.
 See [binary I/O](io.md), [bitfields](bitfields.md), and
 [compound declarations](compounds.md) for the contained types and cursor rules.

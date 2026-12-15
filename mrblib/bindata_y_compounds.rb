@@ -65,6 +65,32 @@ module BinData
       @defaults[:overflow] = policy
     end
 
+    def search_namespace(*names)
+      update_type_search(:search_namespace, names)
+    end
+
+    def search_prefix(*names)
+      update_type_search(:search_prefix, names)
+    end
+
+    def update_type_search(key, names)
+      return @defaults[key] || [] if names.empty?
+      raise SchemaError, 'compound schema is already in use' if @defaults.frozen?
+      values = []
+      names.each do |name|
+        entries = name.is_a?(::Array) ? name : [name]
+        entries.each do |entry|
+          unless entry.is_a?(Symbol) || entry.is_a?(::String) || entry.is_a?(Module)
+            raise SchemaError, 'type searches require named namespaces or prefixes'
+          end
+          value = entry.is_a?(Module) ? entry.name : entry.to_s
+          raise SchemaError, 'type searches cannot use anonymous or empty names' if !value || value.empty?
+          values << value.dup.freeze
+        end
+      end
+      @defaults[key] = ((@defaults[key] || []) + values).uniq.freeze
+    end
+
     def hide(*names)
       @hidden.concat(names)
     end
@@ -86,10 +112,13 @@ module BinData
       field(type, args[0], args[1] || {}, &block)
     end
 
-    def skip(name = nil, options = {}); field(:skip, name, options); end
+    def skip(name = nil, options = {}, &block); field(:skip, name, options, &block); end
 
     def to_struct
       schema = Class.new(Struct)
+      schema.__set_type_namespace(@defaults[:namespace]) if @defaults[:namespace]
+      schema.search_namespace(*(@defaults[:search_namespace] || []))
+      schema.search_prefix(*(@defaults[:search_prefix] || []))
       schema.endian(@defaults[:endian]) if @defaults[:endian]
       schema.overflow(@defaults[:overflow]) if @defaults[:overflow]
       @entries.each { |name, descriptor| schema.add_field(Field.new(name, descriptor)) }
@@ -144,7 +173,10 @@ module BinData
         declarations = CompoundDeclarations.new(defaults)
         declarations.instance_eval(&block)
         [:choice, options.merge(:choices => declarations.to_choices)]
-      when :array, :buffer
+      when :skip
+        raise SchemaError, 'a skip block cannot also declare until_valid' if options.key?(:until_valid)
+        [:skip, options.merge(:until_valid => build_struct({}, defaults, &block))]
+      when :array, :buffer, :section, :delayed_io
         raise SchemaError, 'a compound block cannot also declare type' if options.key?(:type)
         declarations = CompoundDeclarations.new(defaults)
         declarations.instance_eval(&block)
@@ -166,6 +198,10 @@ module BinData
       end
       raise SchemaError, 'struct fields and a declaration block are mutually exclusive' if block && options.key?(:fields)
       schema = Class.new(Struct)
+      namespace = options.key?(:namespace) ? options[:namespace] : defaults[:namespace]
+      schema.__set_type_namespace(namespace) if namespace
+      schema.search_namespace(*(options[:search_namespace] || defaults[:search_namespace] || []))
+      schema.search_prefix(*(options[:search_prefix] || defaults[:search_prefix] || []))
       order = options.key?(:endian) ? options[:endian] : defaults[:endian]
       policy = options.key?(:overflow) ? options[:overflow] : defaults[:overflow]
       schema.endian(order) if order
@@ -177,8 +213,7 @@ module BinData
           unless declaration.is_a?(::Array) && declaration.length >= 1 && declaration.length <= 3
             raise SchemaError, 'struct fields use [type, name, options]'
           end
-          descriptor = BinData.type(declaration[0], declaration[2] || {},
-                                    { :endian => schema.endian, :overflow => schema.overflow }, depth + 1)
+          descriptor = BinData.type(declaration[0], declaration[2] || {}, schema.type_resolution_defaults, depth + 1)
           schema.add_field(Field.new(declaration[1], descriptor))
         end
       end
@@ -196,8 +231,12 @@ module BinData
     def initialize(options, defaults, depth = 0)
       raise SchemaError, 'type nesting is too deep' if depth >= 64
       schema = CompoundDSL.build_struct(options, defaults, depth)
+      if schema.abstract_endian_schema?
+        order = options[:endian] == :big_and_little ? defaults[:endian] : (options[:endian] || defaults[:endian])
+        schema = schema.endian_variant(order)
+      end
       record_options = options.dup
-      [:fields, :endian, :overflow].each { |key| record_options.delete(key) }
+      [:fields, :endian, :overflow, :namespace, :search_namespace, :search_prefix].each { |key| record_options.delete(key) }
       record_options.delete(:hide) unless record_options[:hide] == true || record_options[:hide] == false
       record_options[:type] = schema
       super(record_options, defaults)
@@ -222,17 +261,18 @@ module BinData
       end
 
       def descriptor(options = {}, defaults = {})
+        return BinData.type(self, options, defaults) if abstract_endian_schema?
         self == Struct ? StructType.new(options, defaults) : RecordType.new(options.merge(:type => self), defaults)
       end
 
-      def read(source, parameters = {}, limits = nil)
-        return super(source, parameters, limits) unless self == Struct
-        new(parameters).read(source, limits || {})
+      def read(source, parameters = {}, limits = nil, &block)
+        return super(source, parameters, limits, &block) unless self == Struct
+        new(parameters).read(source, limits || {}, &block)
       end
 
-      def read_exact(source, parameters = {}, limits = nil)
-        return super(source, parameters, limits) unless self == Struct
-        new(parameters).read_exact(source, limits || {})
+      def read_exact(source, parameters = {}, limits = nil, &block)
+        return super(source, parameters, limits, &block) unless self == Struct
+        new(parameters).read_exact(source, limits || {}, &block)
       end
     end
   end
@@ -512,7 +552,7 @@ module BinData
       def choice_declarations
         unless @choice_declarations
           inherited = superclass.respond_to?(:choice_declarations) ? superclass.choice_declarations : nil
-          @choice_declarations = CompoundDeclarations.new(inherited ? inherited.defaults : {})
+          @choice_declarations = CompoundDeclarations.new((inherited ? inherited.defaults : {}).merge(type_resolution_defaults))
           if inherited
             superclass.lock_choice_schema!
             @choice_declarations.entries.concat(inherited.entries)
@@ -530,10 +570,11 @@ module BinData
 
       def field(type, key = nil, options = {}, &block)
         raise SchemaError, 'choice schema is already in use' if @choice_schema_locked
+        type_resolution_defaults.each { |key, value| choice_declarations.defaults[key] = value }
         choice_declarations.field(type, key, options, &block)
       end
 
-      def skip(key = nil, options = {}); field(:skip, key, options); end
+      def skip(key = nil, options = {}, &block); field(:skip, key, options, &block); end
 
       def endian(order = nil)
         raise SchemaError, 'choice schema is already in use' if order && @choice_schema_locked
@@ -547,6 +588,7 @@ module BinData
 
       def descriptor(options = {}, defaults = {})
         effective = prepare_parameters(options)
+        defaults = descriptor_resolution_defaults(defaults)
         unless choice_declarations.entries.empty? || effective.key?(:choices)
           options = options.merge(:choices => choice_declarations.to_choices)
         end
@@ -560,13 +602,13 @@ module BinData
       end
 
       def method_missing(type, *args, &block)
-        return super unless BinData.known_type?(type)
+        return super unless BinData.known_type?(type, choice_declarations.defaults.merge(type_resolution_defaults))
         raise ArgumentError, 'a choice declaration expects a key and optional options' if args.length > 2
         field(type, args[0], args[1] || {}, &block)
       end
 
       def respond_to_missing?(type, include_private = false)
-        BinData.known_type?(type) || super
+        BinData.known_type?(type, choice_declarations.defaults.merge(type_resolution_defaults)) || super
       end
     end
 

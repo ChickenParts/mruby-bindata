@@ -58,16 +58,42 @@ Both standalone classes include `Enumerable` and support:
 | `[]`, `at`, `first`, `last` | Read an element; `[]` also supports ranges or start/count slices. |
 | `[]=`, `push`, `<<`, `concat`, `unshift`, `insert` | Assign or append normalized elements. Explicit writes beyond the end fill the gap with defaults. |
 | `resize(count)` | Grow with independent defaults or remove trailing elements. |
-| `pop`, `shift`, `delete_at` | Remove one element and return it, or return `nil` when absent. |
+| `pop`, `shift`, `delete_at` | Remove one element and return it, or return `nil` when absent. `pop(count)` and `shift(count)` return an Array of removed elements. |
 | `length`, `size`, `empty?`, `each` | Ordinary collection inspection and iteration. |
 | `index(value)`, `find_index(value)`, `find_index { ... }` | Find the first matching position. |
 | `to_ary`, `to_a` | Obtain a Ruby Array; see the storage distinctions below. |
 
 Indexed reads do not grow the collection. An out-of-range read returns `nil`;
-only an explicit mutation can allocate new elements. Slice assignment is not
-implemented; use `insert`, `resize`, or `assign` instead. `pop` and `shift`
-accept no count argument. On minimal mruby builds without Enumerator support,
-`each` requires a block.
+only an explicit mutation can allocate new elements. Slice assignment accepts
+`array[start, count] = values` and `array[range] = values`, including negative
+indices, empty insertion ranges, and deletion with `[]`. Writing beyond the
+end fills a typed array with element defaults and a byte array with zero bytes.
+Negative counts and indices before the beginning raise before changing data.
+On minimal mruby builds without Enumerator support, `each` requires a block.
+
+`pop(count)` and `shift(count)` return a Ruby Array in the original order,
+removing at most the current length. A zero count returns `[]`; omitting the
+count returns one element or `nil`. Typed-array removals retain their compound
+elements, while byte-array removals return byte Integers. These operations and
+slice replacement check collection budgets before allocating their result.
+
+```ruby
+numbers = BinData::Array.new([1, 2, 3, 4], :type => :uint8)
+numbers[1, 2] = [8, 9, 10]
+numbers.snapshot # => [1, 8, 9, 10, 4]
+numbers[-3..-2] = [7]
+numbers.pop(2)    # => [7, 4]
+numbers.snapshot # => [1, 8]
+```
+
+Slice replacement normalizes all incoming elements before replacing storage.
+Invalid input preserves the old values. Surviving compound elements retain
+their identities and cached Choice alternatives; their parent/index contexts
+are rebound after movement. Replacement records and Choice values are copied
+so changing a source object does not also change the destination slice. General
+typed-array slices and count removals are local additions; the upstream
+`Uint8Array` supports the corresponding collection operations through its
+contained Ruby Array.
 
 For standalone values, zero-argument `index` is the value's index in its
 containing array, or `nil` when there is no containing array. This preserves
